@@ -36,14 +36,18 @@ export const OperationFeedback = tsxComponent(function OperationFeedback(_props:
   const setChecking = writeRef(checkingState);
   const checkErrorState = shallowRef('');
   const setCheckError = writeRef(checkErrorState);
+  const checkedState = shallowRef(false);
+  const setChecked = writeRef(checkedState);
   const watchCheckError = watchRender();
   return ({ operation, onCheck, onRetry, onDismiss }) => {
     const checking = checkingState.value;
     const checkError = checkErrorState.value;
+    const checked = checkedState.value;
     const id = operation?.id,
       state = operation?.state;
     watchCheckError(() => {
       setCheckError('');
+      setChecked(false);
     }, [id, state]);
     if (!operation) return null;
     const uncertain = state === 'uncertain';
@@ -84,11 +88,17 @@ export const OperationFeedback = tsxComponent(function OperationFeedback(_props:
               setChecking(true);
               setCheckError('');
               void onCheck()
+                .then(() => setChecked(true))
                 .catch(() => setCheckError('暂时无法核对，请恢复连接后再试。'))
                 .finally(() => setChecking(false));
             }}
           >
             {checking ? '核对中…' : '核对状态'}
+          </button>
+        )}
+        {uncertain && checked && onDismiss && (
+          <button type="button" class="secondary" onClick={onDismiss}>
+            忽略并继续
           </button>
         )}
         {state === 'rejected' && onRetry && (

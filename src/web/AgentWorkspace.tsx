@@ -26,7 +26,7 @@ import type {
   PluginChoice,
 } from '../shared/types';
 import { applyViewDelta } from '../shared/delta';
-import { mergeOperation, readPending, rememberOperation } from './operation-state';
+import { forgetPendingOperation, mergeOperation, readPending, rememberOperation } from './operation-state';
 import { ModelSettings, modelLabel, settingsUpdate, type ModelUpdate } from './ModelSettings';
 import { RequestCards, type RequestResponse } from './RequestCards';
 import { NewConversation, type NewConversationInput } from './NewConversation';
@@ -297,6 +297,8 @@ export default tsxComponent(function AgentWorkspace(_props: {
   const watchOutgoingOperation2 = watchRender();
   const watchBusy = watchRender();
   const watchUpdateBlocked = watchRender();
+  const watchUncertainSync = watchRender();
+  const watchRespondResolved = watchRender();
   return ({ route, navigate, onBusy, onUpdateBlocked, active = true }) => {
     const backendId = route.backend ?? DEFAULT_BACKEND;
     const backend = backendState.value;
@@ -598,6 +600,39 @@ export default tsxComponent(function AgentWorkspace(_props: {
       }
       if (selectedId.current === operation.threadId) setOperations((old) => mergeOperation(old, operation));
     }
+    async function reconcileOperation(operation: Operation) {
+      try {
+        const result = await api<Operation>(`/operations/${operation.id}`);
+        if (
+          result.state === 'uncertain' &&
+          result.kind === 'respond' &&
+          viewRef.current?.id === result.threadId &&
+          viewRef.current.synchronized &&
+          !(viewRef.current.requests?.length)
+        ) {
+          receiveOperation({ ...result, state: 'completed', error: null, updatedAt: Date.now() });
+          return;
+        }
+        receiveOperation(result);
+      } catch (e) {
+        if (
+          e instanceof ApiError &&
+          e.status === 404 &&
+          deviceSession.online &&
+          (statusState.value?.connected === true || viewRef.current?.synchronized === true)
+        ) {
+          // Desktop is online and explicitly confirmed this requestId was never recorded/executed.
+          receiveOperation({
+            ...operation,
+            state: 'rejected',
+            error: '电脑未收到此请求，未执行，可重新操作。',
+            updatedAt: Date.now(),
+          });
+          return;
+        }
+        throw e;
+      }
+    }
     watchBackend2(() => {
       if (location.hash) history.replaceState(history.state, '', routeURL(route));
       void api<{ device: { id: string }; status?: GatewayStatus }>('/session')
@@ -760,11 +795,7 @@ export default tsxComponent(function AgentWorkspace(_props: {
       setThreadError('');
       followBottom.current = true;
       for (const operation of savedOperations)
-        void api<Operation>(`/operations/${operation.id}`)
-          .then((result) => {
-            if (!disposed) receiveOperation(result);
-          })
-          .catch(() => {});
+        void reconcileOperation(operation).catch(() => {});
       // The empty workspace has no native conversation to subscribe to.
       const unsubscribe =
         id === 'new'
@@ -1074,7 +1105,7 @@ export default tsxComponent(function AgentWorkspace(_props: {
           return;
         }
         try {
-          receiveOperation(await api<Operation>(`/operations/${requestId}`));
+          await reconcileOperation(pendingOperation);
         } catch {
           receiveOperation({
             ...pendingOperation,
@@ -1261,8 +1292,27 @@ export default tsxComponent(function AgentWorkspace(_props: {
     const blocksSend = (operation?: Operation) =>
       !!operation &&
       operation.kind !== 'open' &&
+      !dismissedDeliveryIds.value.has(operation.id) &&
       ['received', 'dispatching', 'uncertain'].includes(operation.state);
     const pending = [drafts.outgoing?.operation, ...currentOperations].some(blocksSend);
+    watchUncertainSync(() => {
+      if (!stream || !deviceSession.online) return;
+      if (statusState.value?.connected !== true && !view?.synchronized) return;
+      const uncertainOps = currentOperations.filter(
+        (op) => op.state === 'uncertain' && !dismissedDeliveryIds.value.has(op.id),
+      );
+      for (const op of uncertainOps) {
+        void reconcileOperation(op).catch(() => {});
+      }
+    }, [stream, status?.connected, view?.synchronized, selected?.id, backendId]);
+    watchRespondResolved(() => {
+      if (!view?.synchronized || (view.requests?.length ?? 0) > 0) return;
+      for (const op of currentOperations) {
+        if (op.kind === 'respond' && op.state === 'uncertain') {
+          receiveOperation({ ...op, state: 'completed', error: null, updatedAt: Date.now() });
+        }
+      }
+    }, [view?.synchronized, view?.requests?.length, selected?.id]);
     function boundedAntigravityQuestion(current: ThreadView | null) {
       const currentBackend = backendState.value;
       if (
@@ -1295,8 +1345,11 @@ export default tsxComponent(function AgentWorkspace(_props: {
     const canCreateConversation =
       !!status?.writesEnabled && status.capabilities.newThread && !busy && !uploading;
     const delivery =
-      visibleOperations.find((x) => ['received', 'dispatching', 'uncertain'].includes(x.state)) ??
-      visibleOperations[0];
+      visibleOperations.find(
+        (x) =>
+          !dismissedDeliveryIds.value.has(x.id) &&
+          ['received', 'dispatching', 'uncertain'].includes(x.state),
+      ) ?? visibleOperations[0];
     const canCompose =
       stream &&
       !!view?.synchronized &&
@@ -1409,9 +1462,7 @@ export default tsxComponent(function AgentWorkspace(_props: {
         return;
       // A receipt can remove the journal entry just before the browser saves the updated draft.
       recoveredDraft.current = outgoingOperation.id;
-      void api<Operation>(`/operations/${outgoingOperation.id}`)
-        .then(receiveOperation)
-        .catch(() => {});
+      void reconcileOperation(outgoingOperation).catch(() => {});
     }, [deviceId, outgoingOperation, stream]);
     const hasOutgoingFailure =
       outgoingOperation?.state === 'rejected' || outgoingOperation?.state === 'failed';
@@ -1455,9 +1506,9 @@ export default tsxComponent(function AgentWorkspace(_props: {
     const latestMessageAt = messages.reduce((max, m) => Math.max(max, m.createdAt ?? 0), 0);
     const staleFailedDelivery =
       !!delivery &&
-      (delivery.state === 'rejected' || delivery.state === 'failed') &&
       (dismissedDeliveryIds.value.has(delivery.id) ||
-        latestMessageAt > delivery.updatedAt + 5_000);
+        ((delivery.state === 'rejected' || delivery.state === 'failed') &&
+          latestMessageAt > delivery.updatedAt + 5_000));
     const composerDelivery =
       delivery?.id === outgoingOperation?.id || staleFailedDelivery ? undefined : delivery;
     const draftHasContent = !!(
@@ -1842,9 +1893,7 @@ export default tsxComponent(function AgentWorkspace(_props: {
                       draft={outgoing.draft}
                       hasFailure={hasOutgoingFailure}
                       draftHasContent={draftHasContent}
-                      onCheck={async () =>
-                        receiveOperation(await api<Operation>(`/operations/${outgoing.operation.id}`))
-                      }
+                      onCheck={async () => reconcileOperation(outgoing.operation)}
                       onRetry={
                         outgoing.operation.state === 'rejected' &&
                         canCompose &&
@@ -2012,11 +2061,7 @@ export default tsxComponent(function AgentWorkspace(_props: {
                       )}
                       <OperationFeedback
                         operation={composerDelivery}
-                        onCheck={
-                          delivery
-                            ? async () => receiveOperation(await api<Operation>(`/operations/${delivery.id}`))
-                            : undefined
-                        }
+                        onCheck={delivery ? async () => reconcileOperation(delivery) : undefined}
                         onRetry={
                           delivery?.state === 'rejected' &&
                           ['send', 'steer'].includes(delivery.kind) &&
@@ -2035,6 +2080,9 @@ export default tsxComponent(function AgentWorkspace(_props: {
                                 const next = new Set(dismissedDeliveryIds.value);
                                 next.add(composerDelivery.id);
                                 dismissedDeliveryIds.value = next;
+                                if (composerDelivery.state === 'uncertain') {
+                                  forgetPendingOperation(deviceId, composerDelivery.id);
+                                }
                               }
                             : undefined
                         }
@@ -2345,11 +2393,7 @@ export default tsxComponent(function AgentWorkspace(_props: {
                         error || (!status?.writesEnabled ? '电脑连接暂不可用，消息草稿会保留。' : undefined)
                       }
                       operation={delivery?.kind === 'create' ? delivery : undefined}
-                      onCheck={
-                        delivery
-                          ? async () => receiveOperation(await api<Operation>(`/operations/${delivery.id}`))
-                          : undefined
-                      }
+                      onCheck={delivery ? async () => reconcileOperation(delivery) : undefined}
                       onCreate={(input) => void act('create', input)}
                     />
                     {operations.find(
@@ -2400,10 +2444,7 @@ export default tsxComponent(function AgentWorkspace(_props: {
                     }
                   }}
                   onCheck={
-                    threadActionOperation
-                      ? async () =>
-                          receiveOperation(await api<Operation>(`/operations/${threadActionOperation.id}`))
-                      : undefined
+                    threadActionOperation ? async () => reconcileOperation(threadActionOperation) : undefined
                   }
                   onClose={() => {
                     if (threadAction.kind === 'fork') creationRequest.current = undefined;
@@ -2473,7 +2514,12 @@ export default tsxComponent(function AgentWorkspace(_props: {
                 ]}
                 operations={currentOperations}
                 onClose={() => setToolsOpen(false)}
-                onCheckOperation={async (id) => receiveOperation(await api<Operation>(`/operations/${id}`))}
+                onCheckOperation={async (id) => {
+                  const existing =
+                    currentOperations.find((op) => op.id === id) ?? operationSnapshots.current.get(id);
+                  if (existing) await reconcileOperation(existing);
+                  else receiveOperation(await api<Operation>(`/operations/${id}`));
+                }}
                 onRemoveQueue={(messageId) => void act('queue-remove', { messageId })}
                 onOpenThread={(thread) => navigate({ page: 'workbench', backend: backendId, thread })}
               />

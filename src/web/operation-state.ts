@@ -49,3 +49,15 @@ export function rememberOperation(deviceId: string, operation: Operation): void 
   if (unresolved.has(operation.state)) saved.push(operation);
   localStorage.setItem(key, JSON.stringify(saved));
 }
+
+export function forgetPendingOperation(deviceId: string, operationId: string): void {
+  const key = `pocket-pending:${deviceId}`;
+  try {
+    const saved = JSON.parse(localStorage.getItem(key) ?? '[]');
+    if (!Array.isArray(saved)) return;
+    const next = saved.filter((item) => item?.id !== operationId);
+    if (next.length !== saved.length) localStorage.setItem(key, JSON.stringify(next));
+  } catch {
+    /* ignore storage errors */
+  }
+}

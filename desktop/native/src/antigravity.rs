@@ -1098,15 +1098,63 @@ impl Backend {
             .await,
             Delivery::Completed(None),
         );
-        if matches!(result, Delivery::Uncertain)
-            && interaction["askQuestion"].is_object()
-            && self
-                .confirm_question(&daemon, &target_cascade, &interaction, answer)
-                .await
-        {
-            return Delivery::Completed(None);
+        if matches!(result, Delivery::Uncertain) {
+            if interaction["askQuestion"].is_object()
+                && self
+                    .confirm_question(&daemon, &target_cascade, &interaction, answer)
+                    .await
+            {
+                return Delivery::Completed(None);
+            }
+            if interaction["permission"].is_object()
+                && self
+                    .confirm_permission(&daemon, &target_cascade, &interaction)
+                    .await
+            {
+                return Delivery::Completed(None);
+            }
         }
         result
+    }
+
+    async fn confirm_permission(&self, daemon: &Daemon, thread: &str, sent: &Value) -> bool {
+        let (Some(trajectory), Some(index)) = (
+            sent["trajectoryId"].as_str(),
+            sent["stepIndex"]
+                .as_u64()
+                .and_then(|index| usize::try_from(index).ok()),
+        ) else {
+            return false;
+        };
+        tokio::time::timeout(QUESTION_RECEIPT_TIMEOUT, async {
+            for attempt in 0..3 {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                let step = match self.readable_trajectory(daemon, thread).await {
+                    Ok(Some(mut data)) => {
+                        let native = &mut data["trajectory"];
+                        if native["cascadeId"] != thread || native["trajectoryId"] != trajectory {
+                            return false;
+                        }
+                        native["steps"].get_mut(index).map(Value::take)
+                    }
+                    Ok(None) => history::step(self, daemon, thread, trajectory, index)
+                        .await
+                        .ok()
+                        .flatten(),
+                    Err(_) => None,
+                };
+                if step.is_some_and(|step| {
+                    step["status"].as_str() != Some("CORTEX_STEP_STATUS_WAITING")
+                }) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false)
     }
 
     async fn confirm_question(

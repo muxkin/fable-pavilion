@@ -2,6 +2,7 @@ import { expect, it } from 'vitest';
 import { createSSRApp, type VNode } from 'vue';
 import { renderToString } from '@vue/server-renderer';
 import { OperationFeedback, operationActivity } from '../src/web/OperationFeedback';
+import { forgetPendingOperation, readPending, rememberOperation } from '../src/web/operation-state';
 import { UploadProgress, type UploadItem } from '../src/web/UploadProgress';
 import type { Operation } from '../src/shared/types';
 
@@ -63,4 +64,27 @@ it('removes completed upload progress immediately and preserves unfinished files
   );
   expect(failed).toContain('空间不足');
   expect(failed).toContain('清除上传错误');
+});
+
+it('forgets dismissed pending operations from localStorage journal', () => {
+  const store = new Map<string, string>();
+  const prev = (globalThis as { localStorage?: unknown }).localStorage;
+  (globalThis as { localStorage?: unknown }).localStorage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      store.set(k, v);
+    },
+    removeItem: (k: string) => {
+      store.delete(k);
+    },
+  };
+  try {
+    rememberOperation('dev-1', { ...operation, id: 'op-1', kind: 'respond', state: 'uncertain' });
+    expect(readPending('dev-1', 'thread')).toHaveLength(1);
+    forgetPendingOperation('dev-1', 'op-1');
+    expect(readPending('dev-1', 'thread')).toHaveLength(0);
+  } finally {
+    if (prev === undefined) delete (globalThis as { localStorage?: unknown }).localStorage;
+    else (globalThis as { localStorage?: unknown }).localStorage = prev;
+  }
 });
