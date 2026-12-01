@@ -16,21 +16,243 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-function snapshot(id: string) {
+function snapshot(id: string, epoch = 'epoch', revision = 1, backendId = DEFAULT_BACKEND) {
   return {
     type: 'sync',
     threadId: id,
+    backendId,
     updates: [
       {
         kind: 'manifest',
-        epoch: 'epoch',
-        thread: { id, revision: 1 },
+        epoch,
+        thread: { id, revision },
         order: ['message'],
         changed: [{ id: 'message', role: 'assistant', text: 'History for ' + id }],
       },
     ],
   };
 }
+
+function attachControl(session: DeviceSession, path: 'relay' | 'direct') {
+  let receive: ((event: Record<string, unknown>) => void) | undefined;
+  let disconnected: (() => void) | undefined;
+  const link = {
+    closed: false,
+    ready: Promise.resolve({ status: {} }),
+    request: vi.fn(async (_type: string, _data: Record<string, unknown>) => ({ value: { ok: true } })),
+    onEvent(listener: typeof receive) {
+      receive = listener;
+      return () => {
+        receive = undefined;
+      };
+    },
+    onClose(listener: typeof disconnected) {
+      disconnected = listener;
+      return () => {
+        disconnected = undefined;
+      };
+    },
+    emit(event: Record<string, unknown>) {
+      receive?.(event);
+    },
+    close() {
+      if (this.closed) return;
+      this.closed = true;
+      disconnected?.();
+    },
+  };
+  (session as any).attach(link, path, 'control');
+  return link;
+}
+
+it.each([DEFAULT_BACKEND, 'antigravity-local'])(
+  'moves the %s watch to direct and restores it on relay fallback',
+  async (backendId) => {
+    const session = new DeviceSession();
+    const relay = attachControl(session, 'relay');
+    const threadId = 'chat';
+    const scope = { threadId, backendId };
+    const revisions: number[] = [];
+    const unsubscribe = session.subscribe(
+      threadId,
+      (event) => {
+        if (event.type === 'thread') revisions.push(event.thread.revision);
+      },
+      backendId,
+    );
+    try {
+      await vi.waitFor(() =>
+        expect(relay.request).toHaveBeenCalledWith('watch', expect.objectContaining(scope), undefined, 10_000),
+      );
+      relay.emit(snapshot(threadId, 'relay-epoch', 1, backendId));
+      await (session as any).processing;
+      const direct = attachControl(session, 'direct');
+      await vi.waitFor(() =>
+        expect(direct.request).toHaveBeenCalledWith(
+          'watch',
+          expect.objectContaining(scope),
+          undefined,
+          10_000,
+        ),
+      );
+
+      direct.emit(snapshot(threadId, 'direct-epoch', 3, backendId));
+      relay.emit(snapshot(threadId, 'relay-epoch', 2, backendId));
+      await (session as any).processing;
+      expect(revisions).toEqual([1, 3]);
+      expect(relay.request).toHaveBeenCalledWith('unwatch', scope, undefined, 2_500);
+
+      relay.request.mockClear();
+      direct.close();
+      await vi.waitFor(() =>
+        expect(relay.request).toHaveBeenCalledWith('watch', expect.objectContaining(scope), undefined, 10_000),
+      );
+      relay.emit(snapshot(threadId, 'new-relay-epoch', 4, backendId));
+      await (session as any).processing;
+      expect(revisions).toEqual([1, 3, 4]);
+
+      unsubscribe();
+      expect(relay.request).toHaveBeenCalledWith('unwatch', scope, undefined, 2_500);
+      relay.emit(snapshot(threadId, 'new-relay-epoch', 5, backendId));
+      await (session as any).processing;
+      expect(revisions).toEqual([1, 3, 4]);
+    } finally {
+      session.disconnect();
+    }
+  },
+);
+
+it('drops a relay snapshot already waiting for cache when the active control link changes', async () => {
+  const session = new DeviceSession();
+  const relay = attachControl(session, 'relay');
+  const listener = vi.fn();
+  const unsubscribe = session.subscribe('chat', listener);
+  const read = deferred<undefined>();
+  try {
+    await vi.waitFor(() =>
+      expect(relay.request).toHaveBeenCalledWith('watch', expect.anything(), undefined, 10_000),
+    );
+    const reading = deferred<void>();
+    vi.mocked(session.cache.get).mockImplementationOnce(() => {
+      reading.resolve();
+      return read.promise;
+    });
+    relay.emit(snapshot('chat', 'old-relay', 1));
+    await reading.promise;
+    const direct = attachControl(session, 'direct');
+    await vi.waitFor(() =>
+      expect(direct.request).toHaveBeenCalledWith('watch', expect.anything(), undefined, 10_000),
+    );
+    direct.emit(snapshot('chat', 'direct', 2));
+    read.resolve(undefined);
+    await (session as any).processing;
+    expect(listener).toHaveBeenCalledExactlyOnceWith({
+      type: 'thread',
+      thread: expect.objectContaining({ revision: 2 }),
+    });
+    expect(session.cache.put).toHaveBeenCalledTimes(1);
+  } finally {
+    read.resolve(undefined);
+    unsubscribe();
+    session.disconnect();
+  }
+});
+
+it.each(['acknowledged', 'disconnected'])(
+  'waits for the old unwatch before rewatching on a host with shared subscriptions (%s)',
+  async (outcome) => {
+    const session = new DeviceSession();
+    const relay = attachControl(session, 'relay');
+    const listener = vi.fn();
+    const unsubscribe = session.subscribe('chat', listener);
+    const release = deferred<void>();
+    try {
+      await vi.waitFor(() =>
+        expect(relay.request).toHaveBeenCalledWith('watch', expect.anything(), undefined, 10_000),
+      );
+      relay.request.mockImplementation(async (type) => {
+        if (type === 'unwatch') {
+          await release.promise;
+          if (outcome === 'disconnected') throw Error('Previous link disconnected');
+        }
+        return { value: { ok: true } };
+      });
+      const direct = attachControl(session, 'direct');
+      relay.emit(snapshot('chat', 'relay', 1));
+      await (session as any).processing;
+      expect(listener).not.toHaveBeenCalled();
+      expect(relay.request).toHaveBeenCalledWith(
+        'unwatch',
+        { threadId: 'chat', backendId: DEFAULT_BACKEND },
+        undefined,
+        2_500,
+      );
+      expect(direct.request).not.toHaveBeenCalledWith('watch', expect.anything(), undefined, 10_000);
+
+      release.resolve();
+      await vi.waitFor(() =>
+        expect(direct.request).toHaveBeenCalledWith('watch', expect.anything(), undefined, 10_000),
+      );
+      direct.emit(snapshot('chat', 'direct', 2));
+      await (session as any).processing;
+      expect(listener).toHaveBeenCalledExactlyOnceWith({
+        type: 'thread',
+        thread: expect.objectContaining({ revision: 2 }),
+      });
+    } finally {
+      release.resolve();
+      unsubscribe();
+      session.disconnect();
+    }
+  },
+);
+
+it('closes a stale direct channel on the first wake probe failure and restores watch on relay', async () => {
+  vi.stubGlobal('document', { visibilityState: 'visible' });
+  const session = new DeviceSession();
+  const relay = attachControl(session, 'relay');
+  const direct = attachControl(session, 'direct');
+  const listener = vi.fn();
+  const unsubscribe = session.subscribe('chat', listener, 'antigravity-local');
+  try {
+    await vi.waitFor(() =>
+      expect(direct.request).toHaveBeenCalledWith(
+        'watch',
+        expect.objectContaining({ threadId: 'chat', backendId: 'antigravity-local' }),
+        undefined,
+        10_000,
+      ),
+    );
+    relay.request.mockClear();
+    direct.request.mockImplementation(async (type) => {
+      if (type === 'ping') throw Error('Direct wake probe timed out');
+      return { value: { ok: true } };
+    });
+    (session as any).wake();
+    await vi.waitFor(() =>
+      expect(direct.request).toHaveBeenCalledWith('ping', {}, undefined, 3_000),
+    );
+    await vi.waitFor(() => expect(direct.closed).toBe(true));
+    await vi.waitFor(() =>
+      expect(relay.request).toHaveBeenCalledWith(
+        'watch',
+        expect.objectContaining({ threadId: 'chat', backendId: 'antigravity-local' }),
+        undefined,
+        10_000,
+      ),
+    );
+    relay.emit(snapshot('chat', 'relay-recovered', 2, 'antigravity-local'));
+    await (session as any).processing;
+    expect(listener).toHaveBeenCalledWith({
+      type: 'thread',
+      thread: expect.objectContaining({ id: 'chat', revision: 2 }),
+    });
+  } finally {
+    unsubscribe();
+    session.disconnect();
+    vi.unstubAllGlobals();
+  }
+});
 
 it('releases inactive chat snapshots while keeping their persistent cache', async () => {
   const session = new DeviceSession();

@@ -11,20 +11,16 @@ pub(super) async fn first_update(
     daemon: &Daemon,
     thread: &str,
     steps: Range<usize>,
+    executors: Range<usize>,
     byte_limit: usize,
     timeout: Duration,
 ) -> Result<Value> {
     let empty = json!({"startIndex":0,"endIndexExclusive":0});
-    let executors = if steps.end > steps.start {
-        json!({"startIndex":0,"endIndexExclusive":1000})
-    } else {
-        empty.clone()
-    };
     let payload = serde_json::to_vec(&json!({
         "conversationId":thread,"subscriberId":Uuid::new_v4(),
         "initialStepsPageBounds":{"startIndex":steps.start,"endIndexExclusive":steps.end},
         "initialGeneratorMetadatasPageBounds":empty,
-        "initialExecutorMetadatasPageBounds":executors,
+        "initialExecutorMetadatasPageBounds":{"startIndex":executors.start,"endIndexExclusive":executors.end},
     }))?;
     let mut request = vec![0];
     request.extend_from_slice(&(payload.len() as u32).to_be_bytes());

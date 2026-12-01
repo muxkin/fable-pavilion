@@ -1,5 +1,18 @@
 # 更新记录
 
+## 1.0.16 — 2026-12-01
+
+- **移动端切后台唤醒与双链路订阅恢复加固**：
+  - 统一工作台控制链路的 `watch` 归属与代数隔离，在 `direct` / `relay` 切换时先退订旧链路再重订新链路，避免跨链路迟到快照或 IndexedDB 缓存覆写实时视图。
+  - 优化移动端（含 Android WebView）从后台切回前台时的链路探活与重订超时（唤醒探活 3 秒首败即切回中继、`unwatch` 2.5 秒上限、`watch` 10 秒上限并在网络失败时主动触发快速探活），避免半开直连通道长时间卡死所有会话同步。
+- **Antigravity 超大会话实时同步与低负载优化**：
+  - 修复超过 32 MiB 的超大会话在运行期间新增步骤导致的尾页失步问题，并限制 `executorMetadatas` 仅按尾部窗口拉取，大幅降低插件轮询负载与单帧体积。
+
+## Rust 桌面适配器 1.0.16 — 2026-12-01
+
+- **Antigravity 超大会话分页与尾页同步加固**：`antigravity/stream.rs`、`antigravity/queue.rs` 与 `antigravity/history.rs` 支持显式 `executorMetadatas` 分页窗口，历史翻页与队列读取不再拉取多余元数据，实时尾页仅拉取最近尾部窗口并在超大时优雅回退；运行中尾页若在探测与拉取之间增长，自动携带余量重试以保持 `synchronized: true`；`antigravity.rs` 将 `oversized_history` 缓存延长至 10 分钟，减少重复全量试探。
+- **长回合操作状态收敛与插件订阅泄漏防护**：`operations.rs` 在终态观测时允许按 `turn_id` 收敛 `send` / `steer` / `interrupt`，修复超长回合 `send` 长期停留在 `accepted` 的问题；`plugin_server.rs` 自动清理超过 60 秒未再轮询的陈旧 `Server::watches` 订阅，防止 `adapter/unwatch` 超时导致后台轮询泄漏。
+
 ## 1.0.15 — 2026-11-28
 
 - **Antigravity Swarm 协作面板与 Worker 轨迹同步查看**：

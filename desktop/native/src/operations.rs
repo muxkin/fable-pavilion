@@ -231,7 +231,7 @@ impl Store {
             "UPDATE operations SET state=?1,turn_id=?2,error=NULL,updated=?3
              WHERE backend_id=?4 AND thread_id=?5
                AND ((kind IN ('send','steer','queue') AND id=?6)
-                    OR (kind='interrupt' AND ?1<>'accepted' AND turn_id=?2))
+                    OR (kind IN ('send','steer','interrupt') AND ?1<>'accepted' AND turn_id=?2))
                AND state IN ('dispatching','accepted','uncertain')
                AND (state<>?1 OR turn_id IS NOT ?2)",
         )?;
@@ -599,6 +599,55 @@ mod tests {
         assert!(!fresh);
         assert_eq!(persisted["state"], "uncertain");
         assert_eq!(persisted["resultThreadId"], thread.to_string());
+        Ok(())
+    }
+
+    #[test]
+    fn observe_plugin_settles_send_by_turn_id_without_request_id() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let mut store = Store::open(&state.path().join("state"))?;
+        let backend = "antigravity";
+        let device = "paired-phone";
+        let thread = Uuid::new_v4().to_string();
+        let tracked = Uuid::new_v4();
+        let untracked = Uuid::new_v4();
+        let send = Write::Send {
+            text: "fixture prompt".to_owned(),
+            files: Vec::new(),
+            skills: Vec::new(),
+            plugin_ids: Vec::new(),
+            model: None,
+        };
+        assert!(store.begin_plugin(backend, tracked, device, &thread, &send)?.1);
+        store.finish_plugin(backend, tracked, Delivery::Accepted(Some("turn-large".into())))?;
+        assert!(
+            store
+                .begin_plugin(backend, untracked, device, &thread, &send)?
+                .1
+        );
+        store.finish_plugin(backend, untracked, Delivery::Accepted(None))?;
+
+        store.observe_plugin(
+            backend,
+            &thread,
+            &[Observation {
+                request: None,
+                turn: "turn-large".into(),
+                state: "completed",
+            }],
+        )?;
+
+        let tracked_row = store
+            .operation_for(backend, device, &tracked.to_string())?
+            .unwrap();
+        assert_eq!(tracked_row["state"], "completed");
+        assert_eq!(tracked_row["turnId"], "turn-large");
+
+        let untracked_row = store
+            .operation_for(backend, device, &untracked.to_string())?
+            .unwrap();
+        assert_eq!(untracked_row["state"], "accepted");
+        assert!(untracked_row["turnId"].is_null());
         Ok(())
     }
 }

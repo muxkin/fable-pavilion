@@ -614,7 +614,7 @@ impl Backend {
         let daemon_id = (daemon.pid, daemon.http_port);
         {
             let mut oversized = self.oversized_history.lock().unwrap();
-            oversized.retain(|old| old.checked.elapsed() < Duration::from_secs(30));
+            oversized.retain(|old| old.checked.elapsed() < Duration::from_secs(600));
             if oversized
                 .iter()
                 .any(|old| old.daemon == daemon_id && old.thread == id)

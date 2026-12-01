@@ -55,6 +55,9 @@ const DIRECT_DISCONNECTED_GRACE = 10_000;
 const DIRECT_RETRY_DELAYS_MS = [5_000, 10_000, 20_000, 45_000, 60_000];
 const HIGH_LATENCY_MS = 500;
 const CONTROL_UNAVAILABLE_MS = 8000;
+const WAKE_PROBE_TIMEOUT = 3_000;
+const WATCH_TIMEOUT = 10_000;
+const UNWATCH_TIMEOUT = 2_500;
 const relaySignals = new Map<string, DiagnosticSignal>([
   ['Host offline', 'adapter-offline'],
   ['Host reconnecting', 'host-reconnecting'],
@@ -107,6 +110,9 @@ export class DeviceSession {
   private peerDisconnectTimer?: ReturnType<typeof setTimeout>;
   private peerFailures = 0;
   private watchRetries = new Map<string, ReturnType<typeof setTimeout>>();
+  private watchControl?: DeviceLink;
+  private watchGeneration = 0;
+  private pendingUnwatches = new Map<string, Promise<unknown>>();
   private waking = false;
   private attempt = 0;
   private pc?: RTCPeerConnection;
@@ -198,14 +204,14 @@ export class DeviceSession {
     }
     if (changedLink && link) void this.measureNetwork();
   }
-  private async measureNetwork() {
+  private async measureNetwork(wake = false) {
     const link = this.networkLink;
-    if (!link || link.closed || this.networkProbe) return;
+    if (!link || link.closed || (this.networkProbe && !wake)) return;
     const probe = (this.networkProbe = Symbol());
     const startedAt = performance.now();
     let confirm = false;
     try {
-      await link.request('ping', {}, undefined, 10000);
+      await link.request('ping', {}, undefined, wake ? WAKE_PROBE_TIMEOUT : 10000);
       if (this.networkProbe !== probe || link.closed) return;
       const latency = Math.round(performance.now() - startedAt);
       this.missedSamples = 0;
@@ -220,7 +226,7 @@ export class DeviceSession {
       this.updateNetwork(latency);
     } catch {
       if (this.networkProbe === probe && !link.closed) {
-        if (++this.missedSamples >= 2) {
+        if (wake || ++this.missedSamples >= 2) {
           recordDiagnostic({
             code: 'control-probe-timeout',
             transport: this.networkState.control ?? undefined,
@@ -294,13 +300,15 @@ export class DeviceSession {
     return this.host;
   }
   private wake = () => {
-    if (document.visibilityState === 'hidden' || this.waking) return;
+    if ((typeof document !== 'undefined' && document.visibilityState === 'hidden') || this.waking) return;
     this.waking = true;
     void (async () => {
       await this.connect();
-      void this.measureNetwork();
+      const beforeControl = this.watchControl;
+      await this.measureNetwork(true);
       // A surviving socket does not imply the phone received every foreground/background update.
-      await this.resume();
+      // If measureNetwork closed a stale direct channel, onClose already switched watchControl and resumed.
+      if (this.watchControl && this.watchControl === beforeControl) await this.resume();
       this.peerFailures = 0;
       if (!this.direct) this.schedulePeer();
     })()
@@ -407,13 +415,7 @@ export class DeviceSession {
       if (!link.closed) liveLinks.set(key, link);
     }
     if (!liveLinks.size) return;
-    const control = liveLinks.get('direct:control') ?? liveLinks.get('relay:control');
-    if (control && !control.closed) {
-      for (const watchKey of this.watchers.keys()) {
-        const [backendId, threadId] = JSON.parse(watchKey) as [string, string];
-        void control.request('unwatch', { threadId, backendId }).catch(() => {});
-      }
-    }
+    this.setWatchControl(undefined);
     for (const unsubscribe of this.linkUnsubscribes.values()) unsubscribe();
     this.linkUnsubscribes.clear();
     const key = this.hostSessionKey(this.host);
@@ -525,11 +527,13 @@ export class DeviceSession {
     this.closePeer();
     for (const link of this.links.values()) link.close();
     this.links.clear();
+    this.setWatchControl(undefined);
     this.watchers.clear();
     this.usageWatchers.clear();
     this.views.clear();
     this.status = undefined;
     this.statuses.clear();
+    this.processing = Promise.resolve();
     this.sessionId = browserId();
   }
   async select(host: PairedHost, persist = true) {
@@ -929,15 +933,16 @@ export class DeviceSession {
       if (generation !== this.generation || this.links.get(key) !== link) return;
       this.links.delete(key);
       this.linkUnsubscribes.delete(key);
+      if (lane === 'control') this.setWatchControl(this.online ? this.link() : undefined);
       this.changed();
       if (lane === 'control') {
-        void this.resume();
         if (path === 'direct') {
           this.closePeer();
           this.schedulePeer(this.nextPeerRetryDelay());
         } else void this.connect();
       }
     });
+    if (lane === 'control') this.setWatchControl(this.online ? this.link() : undefined);
     const unsubEvent = link.onEvent((event, bytes) => {
       if (generation !== this.generation || this.links.get(key) !== link) return;
       if (event.type === 'terminal-output' || event.type === 'terminal-exit') {
@@ -954,15 +959,21 @@ export class DeviceSession {
           ? conversationKey(event.backendId ?? DEFAULT_BACKEND, event.threadId)
           : undefined;
       const listeners = watchKey ? this.watchers.get(watchKey) : undefined;
-      // Do not queue large snapshots for chats that were already left.
-      if (watchKey && !listeners) return;
+      const subscriptionEvent = event.type === 'sync' || event.type === 'event';
+      const watchGeneration = this.watchGeneration;
+      const current = () =>
+        generation === this.generation &&
+        this.links.get(key) === link &&
+        (!subscriptionEvent || (this.watchControl === link && this.watchGeneration === watchGeneration));
+      if (!current() || (watchKey && (!listeners || this.pendingUnwatches.has(this.sessionId + watchKey)))) return;
       this.processing = this.processing
         .then(() => {
-          if (generation !== this.generation || this.links.get(key) !== link) return;
+          if (!current()) return;
           if (watchKey && this.watchers.get(watchKey) !== listeners) return;
-          return this.receive(event);
+          return this.receive(event, watchGeneration);
         })
         .catch(() => {
+          if (!current()) return;
           this.metrics.resyncs++;
           void this.resume();
         });
@@ -971,7 +982,6 @@ export class DeviceSession {
       unsubClose();
       unsubEvent();
     });
-    if (lane === 'control') void this.resume();
     this.changed();
   }
   private link(lane: Lane = 'control') {
@@ -1070,7 +1080,7 @@ export class DeviceSession {
       },
     };
   }
-  private async receive(event: Record<string, any>) {
+  private async receive(event: Record<string, any>, watchGeneration = this.watchGeneration) {
     if (event.type === 'candidate') {
       const candidate = event.candidate ?? null;
       if (this.pc?.remoteDescription) {
@@ -1091,7 +1101,11 @@ export class DeviceSession {
       if (!listeners) return;
       const cacheKey = this.key(`thread:${event.threadId}`, backendId);
       const old = this.views.get(key) ?? (await this.cache.get<CachedThread>(cacheKey));
-      if (generation !== this.generation || this.watchers.get(key) !== listeners) return;
+      if (
+        generation !== this.generation ||
+        this.watchers.get(key) !== listeners ||
+        watchGeneration !== this.watchGeneration
+      ) return;
       let next = old ?? null;
       for (const update of event.updates) {
         next = applySync(next, update);
@@ -1100,7 +1114,7 @@ export class DeviceSession {
       if (!next) {
         this.views.delete(key);
         this.metrics.resyncs++;
-        await this.watchRemote(key, false);
+        void this.watchRemote(key, false);
         return;
       }
       this.views.set(key, next);
@@ -1130,7 +1144,7 @@ export class DeviceSession {
         (await this.cache.get<CachedThread>(this.key(`thread:${threadId}`, backendId)));
       if (generation !== this.generation || this.watchers.get(key) !== listeners || !listeners.has(fn))
         return;
-      if (cached) {
+      if (cached && (!this.views.has(key) || this.views.get(key) === cached)) {
         this.views.set(key, cached);
         fn({
           type: 'thread',
@@ -1157,27 +1171,63 @@ export class DeviceSession {
         this.views.delete(key);
         clearTimeout(this.watchRetries.get(key));
         this.watchRetries.delete(key);
-        if (this.online)
-          void this.link()
-            .request('unwatch', { threadId, backendId })
-            .catch(() => {});
+        if (this.watchControl && !this.watchControl.closed) this.unwatchRemote(key, this.watchControl);
       }
     };
   }
-  private async watchRemote(key: string, useCache = true) {
+  private unwatchRemote(key: string, link: DeviceLink) {
     const [backendId, threadId] = JSON.parse(key) as [string, string];
-    if (!this.online || !this.watchers.has(key)) return;
+    const scoped = this.sessionId + key;
+    // Node hosts share a subscription across links. A late unwatch must finish
+    // before the same conversation is subscribed again, even on a different link.
+    // Bound the wait so a half-open link after mobile backgrounding cannot stall
+    // the new control link for the default 30s RPC timeout.
+    const pending = Promise.allSettled([
+      this.pendingUnwatches.get(scoped),
+      link.request('unwatch', { backendId, threadId }, undefined, UNWATCH_TIMEOUT),
+    ]);
+    this.pendingUnwatches.set(scoped, pending);
+    void pending.then(() => {
+      if (this.pendingUnwatches.get(scoped) === pending) this.pendingUnwatches.delete(scoped);
+    });
+  }
+  private setWatchControl(link: DeviceLink | undefined) {
+    const previous = this.watchControl;
+    if (previous === link) return;
+    this.watchControl = link;
+    this.watchGeneration++;
+    if (previous && !previous.closed)
+      for (const key of this.watchers.keys()) this.unwatchRemote(key, previous);
+    if (link) void this.resume();
+  }
+  private async watchRemote(key: string, useCache = true) {
+    const link = this.watchControl;
+    const watchGeneration = this.watchGeneration;
+    const listeners = this.watchers.get(key);
+    if (!link || link.closed || !listeners) return;
+    const current = () =>
+      this.watchGeneration === watchGeneration && this.watchers.get(key) === listeners && !link.closed;
+    const pending = this.pendingUnwatches.get(this.sessionId + key);
+    if (pending) {
+      await pending;
+      if (!current()) return;
+    }
+    const [backendId, threadId] = JSON.parse(key) as [string, string];
     clearTimeout(this.watchRetries.get(key));
     this.watchRetries.delete(key);
-    const generation = this.generation;
     try {
-      await this.link().request('watch', {
-        threadId,
-        backendId,
-        known: useCache ? checkpoint(this.views.get(key) ?? null) : undefined,
-      });
+      await link.request(
+        'watch',
+        {
+          threadId,
+          backendId,
+          known: useCache ? checkpoint(this.views.get(key) ?? null) : undefined,
+        },
+        undefined,
+        WATCH_TIMEOUT,
+      );
     } catch (error) {
-      if (generation !== this.generation || !this.watchers.has(key)) return;
+      if (!current()) return;
       if (this.online)
         recordDiagnostic({
           code: 'workbench-subscription-failed',
@@ -1189,6 +1239,7 @@ export class DeviceSession {
         for (const fn of this.watchers.get(key) ?? []) fn({ type: 'error', message: error.message });
         return;
       }
+      if (!link.closed && error instanceof RpcError && error.status === 0) void this.measureNetwork(true);
       // Retry subscription confirmation even when the transport itself stays connected.
       this.watchRetries.set(
         key,
@@ -1200,7 +1251,7 @@ export class DeviceSession {
     }
   }
   private async resume() {
-    for (const id of this.watchers.keys()) await this.watchRemote(id).catch(() => {});
+    await Promise.allSettled(Array.from(this.watchers.keys(), (key) => this.watchRemote(key)));
   }
   watchUsage(backendId: string, notify: (snapshot: UsageSnapshot) => void) {
     const generation = this.generation;

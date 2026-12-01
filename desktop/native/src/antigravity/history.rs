@@ -6,6 +6,10 @@ use serde_json::{Value, json};
 use std::{ops::Range, time::Duration};
 
 const CURSOR_PREFIX: &str = "steps:";
+const EXECUTOR_TAIL: usize = 32;
+const EXECUTOR_HEADROOM: usize = 16;
+const STEP_TAIL_HEADROOM: usize = 32;
+const MAX_TAIL_RETRIES: usize = 4;
 
 pub(super) struct Cursor<'a> {
     trajectory: &'a str,
@@ -43,6 +47,7 @@ pub(super) struct Page {
     status: Value,
     running: bool,
     oversized_step: bool,
+    executor_total: usize,
     executor_metadatas: Vec<Value>,
     generator_metadatas: Vec<Value>,
     queue: Option<super::queue::Snapshot>,
@@ -131,8 +136,9 @@ impl Page {
         valid_id(&trajectory)?;
         let status = update["status"].clone();
         let running = supports_append(&status);
-        let executor_metadatas = update["mainTrajectoryUpdate"]["executorMetadatasUpdate"]
-            ["executorMetadatas"]
+        let executor_update = &update["mainTrajectoryUpdate"]["executorMetadatasUpdate"];
+        let executor_total = coordinate(&executor_update["totalLength"]).unwrap_or(0);
+        let executor_metadatas = executor_update["executorMetadatas"]
             .as_array()
             .cloned()
             .unwrap_or_default();
@@ -179,6 +185,7 @@ impl Page {
             status,
             running,
             oversized_step: false,
+            executor_total,
             executor_metadatas,
             generator_metadatas,
             queue,
@@ -218,17 +225,31 @@ async fn read_page(
     daemon: &Daemon,
     thread: &str,
     requested: Range<usize>,
+    executors: Range<usize>,
 ) -> Result<Page> {
     let frame = stream::first_update(
         backend,
         daemon,
         thread,
         requested.clone(),
+        executors,
         MAX_RESPONSE,
         Duration::from_secs(15),
     )
     .await?;
     Page::parse(frame, thread, requested)
+}
+
+fn tail_executor_bounds(total: usize) -> Range<usize> {
+    if total == 0 {
+        0..EXECUTOR_TAIL
+    } else {
+        let start = total.saturating_sub(EXECUTOR_TAIL);
+        let end = total
+            .saturating_add(EXECUTOR_HEADROOM)
+            .min(u32::MAX as usize);
+        start..end
+    }
 }
 
 pub(super) async fn browse(
@@ -238,26 +259,53 @@ pub(super) async fn browse(
     expected_trajectory: &str,
     cursor: Option<Cursor<'_>>,
 ) -> Result<Page> {
-    let (minimum_total, before) = if let Some(cursor) = cursor {
+    let latest = cursor.is_none();
+    let mut include_executors = latest;
+    let (mut minimum_total, mut before, mut executor_total) = if let Some(cursor) = cursor {
         ensure!(
             cursor.trajectory == expected_trajectory,
             "Antigravity 会话历史已变化，请重新打开此会话"
         );
-        (cursor.minimum_total, cursor.before)
+        (cursor.minimum_total, cursor.before, 0)
     } else {
-        let metadata = read_page(backend, daemon, thread, 0..0).await?;
+        let metadata = match read_page(backend, daemon, thread, 0..0, 0..1).await {
+            Ok(page) => page,
+            Err(error) if error.is::<ResponseTooLarge>() => {
+                include_executors = false;
+                read_page(backend, daemon, thread, 0..0, 0..0).await?
+            }
+            Err(error) => return Err(error),
+        };
         metadata.check_revision(expected_trajectory, 0)?;
         if metadata.total == 0 {
             return Ok(metadata);
         }
-        (metadata.total, metadata.total)
+        (metadata.total, metadata.total, metadata.executor_total)
     };
     let mut width = PAGE.min(before);
+    let mut tail_retries = 0usize;
     loop {
-        match read_page(backend, daemon, thread, before - width..before).await {
+        let start = before.saturating_sub(width);
+        let end = if latest && tail_retries > 0 && width == PAGE.min(before) {
+            before
+                .saturating_add(STEP_TAIL_HEADROOM)
+                .min(u32::MAX as usize)
+        } else {
+            before
+        };
+        let executors = if include_executors {
+            tail_executor_bounds(executor_total)
+        } else {
+            0..0
+        };
+        match read_page(backend, daemon, thread, start..end, executors).await {
             Err(error) if error.is::<ResponseTooLarge>() && width > 1 => width = width.div_ceil(2),
+            Err(error) if error.is::<ResponseTooLarge>() && include_executors => {
+                include_executors = false;
+                width = PAGE.min(before);
+            }
             Err(error) if error.is::<ResponseTooLarge>() => {
-                let mut metadata = read_page(backend, daemon, thread, 0..0).await?;
+                let mut metadata = read_page(backend, daemon, thread, 0..0, 0..0).await?;
                 metadata.check_revision(expected_trajectory, minimum_total)?;
                 metadata.start = before - 1;
                 metadata.oversized_step = true;
@@ -266,6 +314,15 @@ pub(super) async fn browse(
             result => {
                 let page = result?;
                 page.check_revision(expected_trajectory, minimum_total)?;
+                if latest && page.total > before && !page.is_tail() && tail_retries < MAX_TAIL_RETRIES
+                {
+                    tail_retries += 1;
+                    minimum_total = page.total;
+                    before = page.total;
+                    executor_total = executor_total.max(page.executor_total);
+                    width = PAGE.min(before);
+                    continue;
+                }
                 return Ok(page);
             }
         }
@@ -296,7 +353,7 @@ pub(super) async fn step_page(
     let Some(end) = index.checked_add(1).filter(|end| *end <= u32::MAX as usize) else {
         return Ok(None);
     };
-    let page = read_page(backend, daemon, thread, index..end).await?;
+    let page = read_page(backend, daemon, thread, index..end, 0..0).await?;
     page.check_revision(expected_trajectory, 0)?;
     Ok(Some(page))
 }
@@ -336,10 +393,14 @@ mod tests {
     struct Fixture {
         full_reads: usize,
         windows: Vec<Range<usize>>,
+        executor_windows: Vec<Range<usize>>,
         trajectory: &'static str,
         total: usize,
+        executor_total: usize,
         oversized: bool,
         oversized_step: Option<usize>,
+        oversized_executors: bool,
+        grow_on_tail_read: usize,
         invalid_indices: bool,
         running: bool,
         question: bool,
@@ -453,16 +514,25 @@ mod tests {
                 let bounds = &body["initialStepsPageBounds"];
                 let start = bounds["startIndex"].as_u64().unwrap() as usize;
                 let end = bounds["endIndexExclusive"].as_u64().unwrap() as usize;
+                let exec_bounds = &body["initialExecutorMetadatasPageBounds"];
+                let exec_start = exec_bounds["startIndex"].as_u64().unwrap_or(0) as usize;
+                let exec_end = exec_bounds["endIndexExclusive"].as_u64().unwrap_or(0) as usize;
                 fixture.windows.push(start..end);
-                if (start == TOTAL - PAGE && end == TOTAL)
+                fixture.executor_windows.push(exec_start..exec_end);
+                if (start == TOTAL - PAGE && end == TOTAL && fixture.grow_on_tail_read == 0 && !fixture.oversized_executors)
                     || fixture
                         .oversized_step
                         .is_some_and(|index| (start..end).contains(&index))
+                    || (fixture.oversized_executors && exec_end > exec_start)
                 {
                     let mut header = vec![0];
                     header.extend_from_slice(&((MAX_RESPONSE + 1) as u32).to_be_bytes());
                     bytes(header)
                 } else {
+                    if fixture.grow_on_tail_read > 0 && start > 0 && end == fixture.total {
+                        fixture.total += 1;
+                        fixture.grow_on_tail_read -= 1;
+                    }
                     let range = start.min(fixture.total)..end.min(fixture.total);
                     let mut indices: Vec<_> = range.clone().collect();
                     if fixture.invalid_indices
@@ -470,13 +540,28 @@ mod tests {
                     {
                         *first += 1;
                     }
+                    let mut main_update = json!({
+                        "stepsUpdate": {
+                            "pageBounds": bounds,
+                            "totalLength": fixture.total,
+                            "indices": indices,
+                            "steps": range.map(|index| message(index, &fixture)).collect::<Vec<_>>(),
+                        }
+                    });
+                    if fixture.executor_total > 0 {
+                        let exec_range = exec_start.min(fixture.executor_total)
+                            ..exec_end.min(fixture.executor_total);
+                        main_update["executorMetadatasUpdate"] = json!({
+                            "totalLength": fixture.executor_total,
+                            "executorMetadatas": exec_range
+                                .map(|index| json!({"terminationReason": "TERMINATION_REASON_COMPLETED", "index": index}))
+                                .collect::<Vec<_>>(),
+                        });
+                    }
                     framed(json!({"update":{
                         "conversationId":THREAD,"trajectoryId":fixture.trajectory,
                         "status":if fixture.running { "CASCADE_RUN_STATUS_RUNNING" } else { "CASCADE_RUN_STATUS_IDLE" },
-                        "mainTrajectoryUpdate":{"stepsUpdate":{
-                            "pageBounds":bounds,"totalLength":fixture.total,"indices":indices,
-                            "steps":range.map(|index| message(index, &fixture)).collect::<Vec<_>>(),
-                        }},
+                        "mainTrajectoryUpdate": main_update,
                     }}))
                 }
             }
@@ -519,10 +604,14 @@ mod tests {
         let fixture = Arc::new(Mutex::new(Fixture {
             full_reads: 0,
             windows: Vec::new(),
+            executor_windows: Vec::new(),
             trajectory: TRAJECTORY,
             total: TOTAL,
+            executor_total: 0,
             oversized: true,
             oversized_step: None,
+            oversized_executors: false,
+            grow_on_tail_read: 0,
             invalid_indices: false,
             running: false,
             question: false,
@@ -978,6 +1067,86 @@ mod tests {
         assert_eq!(normal["thread"]["historyStepCount"], 1);
         assert_eq!(normal["thread"]["canSend"], true);
         assert_eq!(normal["messages"][0]["id"], "antigravity-step-0");
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_tail_growth_retries_with_headroom_and_bounds_executor_metadata() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let (fixture, server) = serve(home.path(), home.path().join("fixture.png")).await;
+        {
+            let mut fixture = fixture.lock().unwrap();
+            fixture.running = true;
+            fixture.grow_on_tail_read = 1;
+            fixture.executor_total = 180;
+        }
+        let backend = Backend::from_config(
+            "fixture".to_owned(),
+            "Fixture".to_owned(),
+            &json!({"home": home.path()}),
+            false,
+            &Value::Null,
+        )?;
+        let latest = backend
+            .read("history.read", &json!({"id": THREAD}), &Value::Null)
+            .await?
+            .context("Missing live tail history")?;
+        assert_eq!(latest["thread"]["synchronized"], true);
+        assert_eq!(latest["thread"]["runtimeStatus"], "running");
+        assert_eq!(latest["thread"]["historyStepCount"], TOTAL + 1);
+        let messages = latest["messages"].as_array().unwrap();
+        assert_eq!(
+            messages.last().unwrap()["id"],
+            format!("antigravity-step-{TOTAL}")
+        );
+        let fixture = fixture.lock().unwrap();
+        assert_eq!(
+            fixture.executor_windows,
+            [
+                0..1,
+                (180 - EXECUTOR_TAIL)..(180 + EXECUTOR_HEADROOM),
+                (180 - EXECUTOR_TAIL)..(180 + EXECUTOR_HEADROOM),
+            ]
+        );
+        assert_eq!(
+            fixture.windows,
+            [
+                0..0,
+                (TOTAL - PAGE)..TOTAL,
+                (TOTAL + 1 - PAGE)..(TOTAL + 1 + STEP_TAIL_HEADROOM),
+            ]
+        );
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oversized_executor_metadata_falls_back_without_hiding_steps() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let (fixture, server) = serve(home.path(), home.path().join("fixture.png")).await;
+        {
+            let mut fixture = fixture.lock().unwrap();
+            fixture.oversized_executors = true;
+            fixture.executor_total = 180;
+        }
+        let backend = Backend::from_config(
+            "fixture".to_owned(),
+            "Fixture".to_owned(),
+            &json!({"home": home.path()}),
+            false,
+            &Value::Null,
+        )?;
+        let latest = backend
+            .read("history.read", &json!({"id": THREAD}), &Value::Null)
+            .await?
+            .context("Missing history after executor fallback")?;
+        assert_eq!(latest["thread"]["synchronized"], true);
+        let messages = latest["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), PAGE);
+        assert_eq!(messages.last().unwrap()["id"], format!("antigravity-step-{}", TOTAL - 1));
+        assert_eq!(messages.last().unwrap()["text"], format!("message {}", TOTAL - 1));
+        assert_eq!(fixture.lock().unwrap().executor_windows, [0..1, 0..0, 0..0]);
         server.abort();
         Ok(())
     }

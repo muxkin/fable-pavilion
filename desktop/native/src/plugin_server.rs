@@ -25,6 +25,7 @@ use tokio::{task::JoinHandle, time::timeout};
 use uuid::Uuid;
 
 const MAX_FRAME: usize = 8 * 1024 * 1024;
+const WATCH_STALE_AFTER: Duration = Duration::from_secs(60);
 
 trait Instance: Sized {
     const SCOPED_CODEX: bool = false;
@@ -140,7 +141,7 @@ impl PluginAdapter for Antigravity {
 struct Server<A: PluginAdapter> {
     adapter: Arc<A>,
     directory: PathBuf,
-    watches: HashMap<String, (Uuid, Arc<Subscription>)>,
+    watches: HashMap<String, (Uuid, Instant, Arc<Subscription>)>,
     maintenance: Option<Uuid>,
     next_message_model: bool,
 }
@@ -174,7 +175,13 @@ impl<A: PluginAdapter> Server<A> {
         })
     }
 
+    fn prune_watches(&mut self) {
+        self.watches
+            .retain(|_, (_, last_seen, _)| last_seen.elapsed() <= WATCH_STALE_AFTER);
+    }
+
     async fn dispatch(&mut self, method: &str, params: &Value, frame: &Value) -> Result<Value> {
+        self.prune_watches();
         if method == "adapter/maintenance" {
             return self.maintain(params);
         }
@@ -208,7 +215,7 @@ impl<A: PluginAdapter> Server<A> {
                 if self
                     .watches
                     .get(thread)
-                    .is_some_and(|(current, _)| *current == watch)
+                    .is_some_and(|(current, _, _)| *current == watch)
                 {
                     self.watches.remove(thread);
                 }
@@ -277,16 +284,21 @@ impl<A: PluginAdapter> Server<A> {
     fn view(&mut self, params: &Value) -> Result<Value> {
         let thread = field(params, "thread")?;
         let watch = Uuid::parse_str(field(params, "watchId")?)?;
+        let now = Instant::now();
         if self
             .watches
             .get(thread)
-            .is_none_or(|(current, _)| *current != watch)
+            .is_none_or(|(current, _, _)| *current != watch)
         {
             let subscription = self.adapter.clone().subscribe(thread)?;
             self.watches
-                .insert(thread.to_owned(), (watch, subscription));
+                .insert(thread.to_owned(), (watch, now, subscription));
         }
-        let (_, subscription) = self.watches.get(thread).expect("created subscription");
+        let (_, last_seen, subscription) = self
+            .watches
+            .get_mut(thread)
+            .expect("created subscription");
+        *last_seen = now;
         let view = subscription.0.borrow();
         let Some(view) = &*view else {
             return Ok(Value::Null);
@@ -326,7 +338,10 @@ impl<A: PluginAdapter> Server<A> {
             }
             _ => {}
         }
-        let live = self.watches.get(thread).map(|(_, live)| live.clone());
+        let live = self
+            .watches
+            .get(thread)
+            .map(|(_, _, live)| live.clone());
         let created = |id: &str| {
             send(&json!({
                 "jsonrpc":"2.0","method":"adapter/threadCreated","generation":params["generation"],
@@ -953,6 +968,47 @@ mod tests {
         let status = server.dispatch("codex/refresh", &Value::Null).await?;
         assert_eq!(status["availability"]["history"], true);
         assert_eq!(status["availability"]["desktop"], false);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prunes_stale_plugin_watches_when_unwatch_is_missed() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut server = Server::<Antigravity>::new(&json!({
+            "sdk":1,"stateDirectory":root.path().join("adapter"),
+            "id":"antigravity-fixture","name":"Fixture Antigravity",
+            "readOnly":true,"config":{"home":root.path().join("absent-antigravity")}
+        }))?;
+        let stale_thread = Uuid::new_v4().to_string();
+        let active_thread = Uuid::new_v4().to_string();
+        let stale_watch = Uuid::new_v4().to_string();
+        let active_watch = Uuid::new_v4().to_string();
+        let _ = server
+            .dispatch(
+                "adapter/view",
+                &json!({"thread": stale_thread, "watchId": stale_watch}),
+                &Value::Null,
+            )
+            .await?;
+        let _ = server
+            .dispatch(
+                "adapter/view",
+                &json!({"thread": active_thread, "watchId": active_watch}),
+                &Value::Null,
+            )
+            .await?;
+        assert_eq!(server.watches.len(), 2);
+        server
+            .watches
+            .get_mut(&stale_thread)
+            .expect("stale watch")
+            .1 = Instant::now() - WATCH_STALE_AFTER - Duration::from_secs(1);
+
+        let _ = server
+            .dispatch("adapter/status", &json!({}), &Value::Null)
+            .await?;
+        assert!(!server.watches.contains_key(&stale_thread));
+        assert!(server.watches.contains_key(&active_thread));
         Ok(())
     }
 }

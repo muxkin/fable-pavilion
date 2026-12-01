@@ -150,6 +150,7 @@ pub(super) async fn read(backend: &Backend, daemon: &Daemon, thread: &str) -> Re
         daemon,
         thread,
         0..0,
+        0..0,
         MAX_FRAME,
         Duration::from_secs(2),
     )
