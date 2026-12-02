@@ -84,6 +84,9 @@ pub(super) async fn run(
                 };
                 next_refresh = tokio::time::Instant::now() + poll_delay;
                 let local_stdio = bundled_cli.is_some() && activity.status == "notLoaded";
+                if !local_stdio {
+                    pending_controls = None;
+                }
                 let store = history.clone();
                 let scanner = question_scanner.clone();
                 let prior = previous.take();
@@ -398,14 +401,15 @@ fn read_view(
         }
     }
     let controls = if local_stdio {
-        pending_controls.cloned().unwrap_or_else(|| {
-            defaults
-                .map(app_server_tools::permission_from_resume)
-                .unwrap_or_else(|| settings::permission(&Value::Null))
-        })
+        pending_controls.cloned()
     } else {
-        settings::permission(&Value::Null)
-    };
+        None
+    }
+    .unwrap_or_else(|| {
+        defaults
+            .map(app_server_tools::permission_from_resume)
+            .unwrap_or_else(|| settings::permission(&Value::Null))
+    });
     thread["controls"] = controls;
     if activity.pending {
         thread["reason"] = json!(

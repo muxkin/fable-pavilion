@@ -1,5 +1,16 @@
 # 更新记录
 
+## 1.0.18 — 2026-12-02
+
+- **Antigravity 与 Codex 会话权限显示对齐**：
+  - 修复工作台在 Codex 桌面占用会话时隐藏权限徽标的问题，保持只读展示真实权限并在弹窗中提示在 Codex 桌面修改。
+  - 切回浏览器标签页时后台自动刷新会话控制状态，确保在 Antigravity 或 Codex 客户端修改全局/会话权限后及时同步。
+
+## Rust 桌面适配器 1.0.18 — 2026-12-02
+
+- **Antigravity 本地权限来源与解析对齐**：`antigravity/stream.rs` 新增 `JetboxSubscribeToState` 本地配置快照读取，`antigravity/permissions.rs` 优先读取 `userConfig.userSettings`（仅在旧版 Language Server 不支持时回退云端 `GetPermissionSettings`），完整对齐客户端对会话覆盖、项目设置、本地全局默认、`AGENT_PERMISSION_PRESET_VETTED`、`autoExecutionPolicy` 及沙箱可用性的解析逻辑；切回当前项目/全局默认权限时清除会话覆盖为 `AGENT_PERMISSION_PRESET_UNSPECIFIED`。
+- **Codex 桌面占用会话权限与 `managed/unrestricted` 沙箱修复**：`codex_live/desktop_tools.rs` 与 `codex_service.rs` 在桌面持有会话时仍从 `state_*.sqlite` 读取并只读展示会话真实权限；`codex_live/app_server_tools.rs` 修复 `managed` 沙箱 `file_system.type == "unrestricted"` 被误判为只读的问题。
+
 ## 1.0.17 — 2026-12-02
 
 - **工作台长公式会话性能与崩溃修复**：

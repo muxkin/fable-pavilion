@@ -306,16 +306,38 @@ impl Local {
             }
             "controls.read" => {
                 let id = params["id"].as_str().context("会话 ID 无效")?;
-                let view = live
-                    .and_then(|live| live.view.borrow().clone())
+                let live_view = live.and_then(|live| live.view.borrow().clone());
+                let desktop_owned = live_view
+                    .as_ref()
+                    .is_some_and(|view| view.app_tools && !view.app_server);
+                let writable_view = live_view
+                    .as_ref()
                     .filter(|view| !view.app_tools || view.app_server);
-                let state = view.as_ref().map_or_else(
-                    || settings::permission(&Value::Null),
-                    |view| view.thread["controls"].clone(),
-                );
-                let mut controls = settings::controls(state, view.is_some());
+                let live_state = live_view
+                    .as_ref()
+                    .map(|view| view.thread["controls"].clone())
+                    .filter(|controls| !controls["permission"].is_null());
+                let state = if let Some(state) = live_state {
+                    state
+                } else if let Ok(thread) = Uuid::parse_str(id) {
+                    let history = self.history.clone();
+                    tokio::task::spawn_blocking(move || {
+                        history
+                            .thread_session_defaults(thread)
+                            .map(|defaults| crate::codex_live::permission_from_resume(&defaults))
+                            .unwrap_or_else(|| settings::permission(&Value::Null))
+                    })
+                    .await?
+                } else {
+                    settings::permission(&Value::Null)
+                };
+                let mut controls = settings::controls(state, writable_view.is_some());
+                if desktop_owned {
+                    controls["permissionUnavailableReason"] =
+                        json!("该会话当前由 Codex 桌面占用，请在电脑上的 Codex 桌面修改权限。");
+                }
                 if let (Some(desktop), Some(view), Ok(thread)) =
-                    (&self.desktop, view.as_ref(), Uuid::parse_str(id))
+                    (&self.desktop, writable_view, Uuid::parse_str(id))
                 {
                     desktop.goals.enrich(&mut controls, thread, view).await;
                 }

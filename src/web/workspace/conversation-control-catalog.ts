@@ -68,13 +68,16 @@ export function useConversationControlCatalog() {
         )
           void read(true);
       };
+      const refreshOnVisible = () => {
+        if (document.visibilityState === 'visible') void read(true);
+      };
       void read();
       const goalPoll = setInterval(refreshGoal, 15000);
-      document.addEventListener('visibilitychange', refreshGoal);
+      document.addEventListener('visibilitychange', refreshOnVisible);
       return () => {
         controller.abort();
         clearInterval(goalPoll);
-        document.removeEventListener('visibilitychange', refreshGoal);
+        document.removeEventListener('visibilitychange', refreshOnVisible);
       };
     }, [
       key,

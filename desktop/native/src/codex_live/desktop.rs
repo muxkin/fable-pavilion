@@ -33,6 +33,7 @@ mod app_server_stdio;
 mod app_server_stream;
 #[path = "app_server_tools.rs"]
 mod app_server_tools;
+pub(crate) use app_server_tools::permission_from_resume;
 #[path = "desktop_tools.rs"]
 mod desktop_tools;
 #[cfg(test)]

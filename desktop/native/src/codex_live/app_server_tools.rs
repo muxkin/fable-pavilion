@@ -34,6 +34,9 @@ fn sandbox_kind(sandbox: &Value) -> Option<&'static str> {
         "workspaceWrite" | "workspace-write" => Some("workspaceWrite"),
         "dangerFullAccess" | "danger-full-access" | "disabled" => Some("dangerFullAccess"),
         "managed" => {
+            if sandbox["file_system"]["type"] == "unrestricted" {
+                return Some("dangerFullAccess");
+            }
             let has_write = sandbox["file_system"]["entries"]
                 .as_array()
                 .into_iter()
@@ -49,7 +52,7 @@ fn sandbox_kind(sandbox: &Value) -> Option<&'static str> {
     }
 }
 
-pub(super) fn permission_from_resume(result: &Value) -> Value {
+pub(crate) fn permission_from_resume(result: &Value) -> Value {
     let sandbox = &result["sandbox"];
     let normalized = sandbox_kind(sandbox);
     let policy = result["approvalPolicy"].as_str();
@@ -384,6 +387,15 @@ mod tests {
             "approvalPolicy": "on-request",
         }));
         assert_eq!(sqlite_managed_ro["permission"], ":read-only");
+
+        let sqlite_managed_unrestricted = permission_from_resume(&json!({
+            "sandbox": {"type": "managed", "file_system": {"type": "unrestricted"}},
+            "approvalPolicy": "never",
+        }));
+        assert_eq!(
+            sqlite_managed_unrestricted["permission"],
+            ":danger-full-access"
+        );
     }
 
     #[test]

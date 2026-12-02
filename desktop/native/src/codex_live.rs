@@ -11,7 +11,9 @@ use uuid::Uuid;
 #[cfg(feature = "official-plugins")]
 mod desktop;
 #[cfg(feature = "official-plugins")]
-pub(crate) use desktop::{Desktop, Thread, native_text, native_user_text, ordered, read_frame};
+pub(crate) use desktop::{
+    Desktop, Thread, native_text, native_user_text, ordered, permission_from_resume, read_frame,
+};
 
 #[cfg(feature = "official-plugins")]
 pub(crate) fn delegated_input(tool: &Value, thread: &str) -> Option<String> {

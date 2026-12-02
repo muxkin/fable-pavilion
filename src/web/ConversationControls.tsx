@@ -117,12 +117,11 @@ export const ConversationControls = tsxComponent(function ConversationControls(_
     const skills = !limitedSend && (!backend || capabilityEnabled(backend.capabilities.skills));
     const plugins = !limitedSend && capabilityEnabled(backend?.capabilities.plugins);
     const antigravity = backend?.product === 'antigravity';
-    const canChangePermission = has('permission');
+    const canChangePermission = !limitedSend && has('permission');
     const showPermission =
-      !limitedSend &&
-      (canChangePermission ||
-        (!antigravity && !!current?.permission) ||
-        request?.target === 'permission');
+      canChangePermission ||
+      (!antigravity && !!current?.permission) ||
+      request?.target === 'permission';
     const showTools =
       skills ||
       plugins ||
