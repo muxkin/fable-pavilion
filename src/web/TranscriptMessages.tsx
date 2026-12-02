@@ -1,6 +1,6 @@
 import { watchRender, writeRef } from './render-effects';
 import { tsxComponent } from './tsx-component';
-import { shallowRef, type VNodeChild } from 'vue';
+import { defineComponent, shallowRef, type PropType, type VNodeChild } from 'vue';
 import type { Message, ConversationRequest, CodexActivity } from '../shared/types';
 import { MessageContent, transcriptContentPath } from './MessageContent';
 import { CodexReplyActions } from './CodexReplyActions';
@@ -9,6 +9,58 @@ import { codexDisplayMessage } from '../shared/codex-transcript';
 import { codexTurnFooters } from './codex-turn-footers';
 import { summarizeToolActivity } from './tool-activity-summary';
 import { Icon } from './Icon';
+
+const TranscriptMessageRow = defineComponent({
+  name: 'TranscriptMessageRow',
+  props: {
+    message: { type: Object as PropType<Message>, required: true },
+    threadId: { type: String, required: true },
+    streaming: { type: Boolean, required: true },
+    codex: { type: Boolean, required: true },
+    agentName: { type: String, required: true },
+    agentAvatar: { type: String, default: undefined },
+  },
+  setup(props) {
+    return () => {
+      const m = props.message;
+      const hasTime =
+        typeof m.createdAt === 'number' &&
+        Number.isFinite(m.createdAt) &&
+        m.createdAt > 0 &&
+        Math.abs(m.createdAt) <= 8.64e15;
+      const timeLabel = hasTime ? formatMessageTime(m.createdAt!) : '';
+      const timeTitle = hasTime ? new Date(m.createdAt!).toLocaleString('zh-CN') : '';
+      const timeIso = hasTime ? new Date(m.createdAt!).toISOString() : undefined;
+      return (
+        <article class={`message ${m.role}`} data-user-turn={m.role === 'user' ? m.id : undefined}>
+          <div class="message-role">
+            {m.role === 'assistant' && props.agentAvatar && (
+              <img class="codex-avatar" src={props.agentAvatar} alt="" width={32} height={32} />
+            )}
+            <span>{m.role === 'user' ? '你' : m.role === 'assistant' ? props.agentName : '工具活动'}</span>
+            {hasTime && m.role !== 'user' && (
+              <time class="message-time" datetime={timeIso} title={timeTitle}>
+                {timeLabel}
+              </time>
+            )}
+          </div>
+          <MessageContent
+            message={m}
+            threadId={props.threadId}
+            streaming={props.streaming}
+            codex={props.codex}
+          />
+          {hasTime && m.role === 'user' && (
+            <time class="message-time message-time-foot" datetime={timeIso} title={timeTitle}>
+              {timeLabel}
+            </time>
+          )}
+        </article>
+      );
+    };
+  },
+});
+
 export const TranscriptMessages = tsxComponent(function TranscriptMessages(_props: {
   messages: Message[];
   threadId: string;
@@ -51,42 +103,17 @@ export const TranscriptMessages = tsxComponent(function TranscriptMessages(_prop
         last.messages.push(message);
       else groups.push({ key: message.id, kind, messages: [message] });
     }
-    const render = (m: Message) => {
-      const hasTime =
-        typeof m.createdAt === 'number' &&
-        Number.isFinite(m.createdAt) &&
-        m.createdAt > 0 &&
-        Math.abs(m.createdAt) <= 8.64e15;
-      const timeLabel = hasTime ? formatMessageTime(m.createdAt!) : '';
-      const timeTitle = hasTime ? new Date(m.createdAt!).toLocaleString('zh-CN') : '';
-      const timeIso = hasTime ? new Date(m.createdAt!).toISOString() : undefined;
-      return (
-        <article key={m.id} class={`message ${m.role}`} data-user-turn={m.role === 'user' ? m.id : undefined}>
-          <div class="message-role">
-            {m.role === 'assistant' && agent.avatar && (
-              <img class="codex-avatar" src={agent.avatar} alt="" width={32} height={32} />
-            )}
-            <span>{m.role === 'user' ? '你' : m.role === 'assistant' ? agent.name : '工具活动'}</span>
-            {hasTime && m.role !== 'user' && (
-              <time class="message-time" datetime={timeIso} title={timeTitle}>
-                {timeLabel}
-              </time>
-            )}
-          </div>
-          <MessageContent
-            message={m}
-            threadId={threadId}
-            streaming={!!activeTurnId && m.turnId === activeTurnId}
-            codex={codex}
-          />
-          {hasTime && m.role === 'user' && (
-            <time class="message-time message-time-foot" datetime={timeIso} title={timeTitle}>
-              {timeLabel}
-            </time>
-          )}
-        </article>
-      );
-    };
+    const render = (m: Message) => (
+      <TranscriptMessageRow
+        key={m.id}
+        message={m}
+        threadId={threadId}
+        streaming={!!activeTurnId && m.turnId === activeTurnId}
+        codex={codex}
+        agentName={agent.name}
+        agentAvatar={agent.avatar}
+      />
+    );
     const renderGroup = (group: (typeof groups)[number]) => {
       if (group.kind === 'tools')
         return (

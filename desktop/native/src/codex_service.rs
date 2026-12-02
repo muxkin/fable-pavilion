@@ -16,9 +16,12 @@ use serde_json::Value;
 use serde_json::json;
 use std::path::PathBuf;
 #[cfg(feature = "official-plugins")]
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 #[cfg(feature = "official-plugins")]
 use uuid::Uuid;
@@ -37,6 +40,8 @@ pub(crate) struct Availability {
     pub create_attachments: bool,
     #[serde(default)]
     pub create_tools: bool,
+    #[serde(default)]
+    pub bundled_app_server: bool,
     pub rename: bool,
     pub fork: bool,
     pub fork_reply: bool,
@@ -74,12 +79,18 @@ pub(crate) fn voice_sdp(sdp: &str) -> bool {
 }
 
 #[cfg(feature = "official-plugins")]
+const IPC_MISS_COOLDOWN: Duration = Duration::from_secs(30);
+
+#[cfg(feature = "official-plugins")]
 pub(crate) struct Local {
     history: History,
     desktop: Option<Desktop>,
     voice: Option<Voice>,
-    ipc_online: AtomicBool,
-    app_server_online: AtomicBool,
+    ipc_online: Arc<AtomicBool>,
+    app_server_online: Arc<AtomicBool>,
+    refreshing: Arc<AtomicBool>,
+    refreshed_once: Arc<AtomicBool>,
+    last_ipc_miss: Arc<Mutex<Option<Instant>>>,
 }
 
 #[cfg(feature = "official-plugins")]
@@ -108,8 +119,11 @@ impl Local {
             history,
             desktop,
             voice,
-            ipc_online: AtomicBool::new(false),
-            app_server_online: AtomicBool::new(false),
+            ipc_online: Arc::new(AtomicBool::new(false)),
+            app_server_online: Arc::new(AtomicBool::new(false)),
+            refreshing: Arc::new(AtomicBool::new(false)),
+            refreshed_once: Arc::new(AtomicBool::new(false)),
+            last_ipc_miss: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -121,6 +135,10 @@ impl Local {
             .unwrap_or_default();
         let ipc_online = self.ipc_online.load(Ordering::Relaxed);
         let app_server_online = self.app_server_online.load(Ordering::Relaxed);
+        let bundled_app_server = self
+            .desktop
+            .as_ref()
+            .is_some_and(|desktop| desktop.reply_fork.supports_blank());
         Availability {
             history: true,
             desktop: self.desktop.is_some(),
@@ -131,11 +149,9 @@ impl Local {
             create_attachments: catalog.can_create(),
             create_tools: catalog.can_create()
                 && catalog.has(Tool::Open)
-                && (ipc_online || app_server_online)
-                && self
-                    .desktop
-                    .as_ref()
-                    .is_some_and(|desktop| desktop.reply_fork.supports_blank()),
+                && (ipc_online || app_server_online || bundled_app_server)
+                && bundled_app_server,
+            bundled_app_server,
             rename: catalog.has(Tool::Rename),
             fork: catalog.has(Tool::Fork),
             fork_reply: self
@@ -148,18 +164,49 @@ impl Local {
     }
 
     pub(crate) async fn refresh(&self) -> Availability {
-        if let Some(desktop) = &self.desktop {
-            let app_server_online = crate::codex_goal::AppServer::available(self.history.home());
-            let (ipc_online, _, _) = tokio::join!(
-                desktop.ipc_available(),
-                desktop.tools.refresh(),
-                desktop.reply_fork.probe()
-            );
-            self.ipc_online.store(ipc_online, Ordering::Relaxed);
-            self.app_server_online
-                .store(app_server_online, Ordering::Relaxed);
+        let Some(desktop) = self.desktop.clone() else {
+            return self.availability();
+        };
+        if !self.refreshed_once.swap(true, Ordering::AcqRel) {
+            self.run_refresh_probes(desktop).await;
+            return self.availability();
+        }
+        // Periodic refreshes run in the background so slow probes never block
+        // live `codex/view` or `codex/execute` calls on the single stdio pipe.
+        if !self.refreshing.swap(true, Ordering::AcqRel) {
+            let home = self.history.home().to_owned();
+            let ipc_online = self.ipc_online.clone();
+            let app_server_online = self.app_server_online.clone();
+            let refreshing = self.refreshing.clone();
+            let last_ipc_miss = self.last_ipc_miss.clone();
+            tokio::spawn(async move {
+                run_probes(
+                    &desktop,
+                    &home,
+                    &ipc_online,
+                    &app_server_online,
+                    &last_ipc_miss,
+                )
+                .await;
+                refreshing.store(false, Ordering::Release);
+            });
         }
         self.availability()
+    }
+
+    async fn run_refresh_probes(&self, desktop: Desktop) {
+        if self.refreshing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        run_probes(
+            &desktop,
+            self.history.home(),
+            &self.ipc_online,
+            &self.app_server_online,
+            &self.last_ipc_miss,
+        )
+        .await;
+        self.refreshing.store(false, Ordering::Release);
     }
 
     pub(crate) fn subscribe(&self, id: Uuid) -> Option<Arc<Thread>> {
@@ -419,6 +466,38 @@ impl Local {
         }
         live.execute(action, request).await
     }
+}
+
+#[cfg(feature = "official-plugins")]
+async fn run_probes(
+    desktop: &Desktop,
+    home: &std::path::Path,
+    ipc_online: &AtomicBool,
+    app_server_online: &AtomicBool,
+    last_ipc_miss: &Mutex<Option<Instant>>,
+) {
+    let app_server = crate::codex_goal::AppServer::available(home);
+    let skip_ipc = last_ipc_miss
+        .lock()
+        .expect("ipc miss mutex poisoned")
+        .is_some_and(|when| when.elapsed() < IPC_MISS_COOLDOWN);
+    let ipc_probe = async {
+        if skip_ipc {
+            false
+        } else {
+            let ok = desktop.ipc_available().await;
+            let mut miss = last_ipc_miss.lock().expect("ipc miss mutex poisoned");
+            *miss = (!ok).then(Instant::now);
+            ok
+        }
+    };
+    let (ipc, _, _) = tokio::join!(
+        ipc_probe,
+        desktop.tools.refresh(),
+        desktop.reply_fork.probe()
+    );
+    ipc_online.store(ipc, Ordering::Relaxed);
+    app_server_online.store(app_server, Ordering::Relaxed);
 }
 
 #[cfg(feature = "official-plugins")]

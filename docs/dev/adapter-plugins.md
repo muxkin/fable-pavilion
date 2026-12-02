@@ -119,7 +119,10 @@ agent-space-native --adapter result <REQUEST_ID>
 
 ### Codex 历史会话发送
 
-原有实时跟随通道不可用时，Codex 插件通过已验证的桌面工具 `read_thread` 和 `send_message_to_thread` 向本机会话发送消息；当同账号 `CODEX_HOME` 下的共享 App Server 控制套接字可用时，插件进一步通过 `thread/resume`、`turn/start`、`turn/steer` 和 `turn/interrupt` 恢复会话权限切换、随消息选择技能与插件、原生图片输入、运行中追加和任务中断，并允许在新会话中使用技能与插件。历史会话通过 `canResumeForSend` 声明可供发送。仅桌面工具可用时，运行中追加沿用 `turn.steer`，并在提交前复核会话标识、目标回合和待处理交互，已上传的附件作为本机文件引用交付。工作台沿用稳定请求 ID 记录操作结果。
+原有实时跟随通道不可用时，Codex 插件按以下顺序协同工作（无需将 Codex 桌面切换为共享 daemon 模式）：
+- 若同账号 `CODEX_HOME` 下的共享 App Server 控制套接字已加载目标会话，插件建立持久 WebSocket 实时订阅，直接接收增量消息、状态变更与命令/文件/权限/提问/表单交互请求并回传审批结果。
+- 否则在默认桌面模式下，从工作台新建会话或向桌面未占用的会话（`notLoaded`）发送消息时，插件按需拉起同版本内置 `codex app-server --listen stdio://` 子进程，通过 `thread/resume`、`turn/start`、`turn/steer`、`turn/interrupt` 和 `thread/settings/update` 提供实时流式输出与完整双向命令/文件/权限/提问/表单审批；回合结束并空闲片刻后自动退出子进程释放 `thread-writer-locks`，避免与 Codex 桌面争用写锁。
+- 若目标会话正由 Codex 桌面私有进程占用（返回写锁冲突或处于已加载活跃态），插件回退至桌面工具 `read_thread`（叠加当前活跃回合的实时增量条目）和 `send_message_to_thread`，并以自适应轮询与增量 rollout 扫描保持同步；历史会话通过 `canResumeForSend` 声明可供发送，运行中追加沿用 `turn.steer` 并在提交前复核会话标识、目标回合和待处理交互。工作台沿用稳定请求 ID 记录操作结果。
 
 ### Codex 长期目标
 

@@ -211,6 +211,12 @@ export class SyncStore {
         return;
       }
     }
+    if (entry.size < 0) {
+      entry.size =
+        entry.value instanceof Uint8Array
+          ? entry.value.byteLength
+          : new TextEncoder().encode(JSON.stringify(entry.value)).length;
+    }
     this.metrics.hitBytes += entry.size;
     this.remember(entry);
     return entry.value;
@@ -219,8 +225,7 @@ export class SyncStore {
     return (this.pending.get(key) ?? this.memory.get(key))?.value as T | undefined;
   }
   put(key: string, value: any, kind: Entry['kind'] = 'text') {
-    const size =
-      value instanceof Uint8Array ? value.byteLength : new TextEncoder().encode(JSON.stringify(value)).length;
+    const size = value instanceof Uint8Array ? value.byteLength : -1;
     this.pending.set(key, { key, value, size, touched: Date.now(), kind });
     if (!this.timer)
       this.timer = setTimeout(() => {
@@ -270,7 +275,15 @@ export class SyncStore {
     this.timer = undefined;
     const entries = [...this.pending.values()];
     this.pending.clear();
-    for (const entry of entries) this.remember(entry);
+    for (const entry of entries) {
+      if (entry.size < 0) {
+        entry.size =
+          entry.value instanceof Uint8Array
+            ? entry.value.byteLength
+            : new TextEncoder().encode(JSON.stringify(entry.value)).length;
+      }
+      this.remember(entry);
+    }
     return this.serialize(async () => {
       if (!entries.length) return;
       try {

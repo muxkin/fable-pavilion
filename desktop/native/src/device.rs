@@ -191,7 +191,7 @@ impl DeviceSession {
         mut requests: mpsc::Receiver<Packet>,
         io: &mut (impl AsyncWrite + Unpin),
     ) -> Result<()> {
-        let mut updates = interval(Duration::from_millis(160));
+        let mut updates = interval(Duration::from_millis(100));
         let mut storage_jobs = StorageJobs(JoinSet::new());
         let mut upload_expiry = interval(Duration::from_secs(1));
         let mut desktop_probe = interval(Duration::from_secs(10));
@@ -587,6 +587,7 @@ impl DeviceSession {
                         supports_steer: view.thread["canSteer"].is_boolean(),
                         file_references: view.thread["canSendFileReferences"] == true,
                         app_server: view.app_server,
+                        live_stream: view.app_server_live,
                     }
                 } else {
                     LiveTransport::Follower

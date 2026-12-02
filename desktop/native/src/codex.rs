@@ -9,7 +9,7 @@ use std::{
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use uuid::Uuid;
 
@@ -85,8 +85,35 @@ pub struct History {
     home: PathBuf,
     host_key: String,
     queued: Arc<Mutex<Option<QueueFile>>>,
+    global_cache: Arc<Mutex<Option<GlobalStateFile>>>,
+    db_cache: Arc<Mutex<Option<CachedDatabase>>>,
     rollouts: crate::history_media::Rollouts,
     replies: crate::reply_history::ReplyHistory,
+}
+
+struct CachedDatabase {
+    version: u64,
+    path: PathBuf,
+    setup_sql: String,
+    home_modified: Option<SystemTime>,
+    checked: Instant,
+}
+
+const DB_CACHE_TTL: Duration = Duration::from_secs(10);
+
+struct GlobalStateFile {
+    modified: SystemTime,
+    length: u64,
+    value: Arc<Value>,
+}
+
+#[cfg(feature = "official-plugins")]
+pub(crate) struct LiveThreadState {
+    pub title: String,
+    pub cwd: String,
+    pub updated_at: i64,
+    pub rollout_path: PathBuf,
+    pub defaults: Value,
 }
 
 #[derive(Serialize)]
@@ -125,7 +152,7 @@ fn columns(db: &Connection, table: &str) -> Result<HashSet<String>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-fn configure_history(db: &Connection) -> Result<()> {
+fn configure_history_sql(db: &Connection) -> Result<String> {
     let threads = columns(db, "threads")?;
     ensure!(
         ["id", "title", "cwd", "archived", "rollout_path"]
@@ -192,7 +219,7 @@ fn configure_history(db: &Connection) -> Result<()> {
     } else {
         "NULL"
     };
-    db.execute_batch(&format!(
+    let sql = format!(
         "CREATE TEMP VIEW threads AS
            SELECT id, title, cwd, archived, rollout_path,
                   {name} AS name, {project} AS project_id, {updated} AS updated_at_ms,
@@ -202,8 +229,9 @@ fn configure_history(db: &Connection) -> Result<()> {
                   {model} AS model,
                   {reasoning_effort} AS reasoning_effort FROM main.threads;
          CREATE TEMP VIEW projects AS {projects};"
-    ))?;
-    Ok(())
+    );
+    db.execute_batch(&sql)?;
+    Ok(sql)
 }
 
 impl History {
@@ -212,6 +240,8 @@ impl History {
             home: home.canonicalize()?,
             host_key: format!("local:{}", std::path::absolute(home)?.display()),
             queued: Default::default(),
+            global_cache: Default::default(),
+            db_cache: Default::default(),
             rollouts: Default::default(),
             replies: Default::default(),
         };
@@ -226,6 +256,32 @@ impl History {
     }
 
     fn database(&self) -> Result<Connection> {
+        let home_modified = fs::metadata(&self.home)
+            .and_then(|info| info.modified())
+            .ok();
+        let cached = {
+            let guard = self.db_cache.lock().expect("db cache mutex poisoned");
+            guard
+                .as_ref()
+                .filter(|entry| {
+                    entry.checked.elapsed() < DB_CACHE_TTL
+                        && entry.home_modified == home_modified
+                        && !self
+                            .home
+                            .join(format!("state_{}.sqlite", entry.version + 1))
+                            .exists()
+                })
+                .map(|entry| (entry.path.clone(), entry.setup_sql.clone()))
+        };
+        if let Some((path, setup_sql)) = cached {
+            if let Ok(db) = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                && db.busy_timeout(Duration::from_millis(500)).is_ok()
+                && db.execute_batch(&setup_sql).is_ok()
+            {
+                return Ok(db);
+            }
+            *self.db_cache.lock().expect("db cache mutex poisoned") = None;
+        }
         let mut candidates = Vec::new();
         for entry in fs::read_dir(&self.home)? {
             let entry = entry?;
@@ -246,15 +302,24 @@ impl History {
         }
         candidates.sort_unstable_by(|first, second| second.cmp(first));
         let mut first_error = None;
-        for (_, path) in candidates {
-            let open = || -> Result<Connection> {
+        for (version, path) in candidates {
+            let open = || -> Result<(Connection, String)> {
                 let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
                 db.busy_timeout(Duration::from_millis(500))?;
-                configure_history(&db)?;
-                Ok(db)
+                let setup_sql = configure_history_sql(&db)?;
+                Ok((db, setup_sql))
             };
             match open() {
-                Ok(db) => return Ok(db),
+                Ok((db, setup_sql)) => {
+                    *self.db_cache.lock().expect("db cache mutex poisoned") = Some(CachedDatabase {
+                        version,
+                        path,
+                        setup_sql,
+                        home_modified,
+                        checked: Instant::now(),
+                    });
+                    return Ok(db);
+                }
                 Err(error) => {
                     first_error.get_or_insert(error);
                 }
@@ -302,12 +367,35 @@ impl History {
         crate::tools_catalog::Catalog::scan(&self.home, Path::new(&cwd), disabled)
     }
 
-    fn global_state(&self) -> Result<Value> {
-        match fs::read(self.home.join(".codex-global-state.json")) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
-            Err(error) => Err(error.into()),
+    fn global_state(&self) -> Result<Arc<Value>> {
+        let path = self.home.join(".codex-global-state.json");
+        let info = match path.metadata() {
+            Ok(info) => info,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                *self.global_cache.lock().expect("global state mutex poisoned") = None;
+                return Ok(Arc::new(Value::Null));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let modified = info.modified()?;
+        let length = info.len();
+        {
+            let cached = self.global_cache.lock().expect("global state mutex poisoned");
+            if let Some(entry) = cached.as_ref()
+                && entry.modified == modified
+                && entry.length == length
+            {
+                return Ok(entry.value.clone());
+            }
         }
+        let bytes = fs::read(&path)?;
+        let value: Arc<Value> = Arc::new(serde_json::from_slice(&bytes)?);
+        *self.global_cache.lock().expect("global state mutex poisoned") = Some(GlobalStateFile {
+            modified,
+            length,
+            value: value.clone(),
+        });
+        Ok(value)
     }
 
     pub fn native_queue(&self, thread: Uuid) -> Result<Vec<Value>> {
@@ -344,8 +432,8 @@ impl History {
     }
 
     pub fn project_aliases(&self) -> Result<Value> {
-        let mut state = self.global_state()?;
-        Ok(state["app-server-project-id-by-legacy-project-id-by-host"][&self.host_key].take())
+        let state = self.global_state()?;
+        Ok(state["app-server-project-id-by-legacy-project-id-by-host"][&self.host_key].clone())
     }
 
     fn model_cache(&self, name: &str) -> Result<Option<Value>> {
@@ -572,6 +660,83 @@ impl History {
             "model": model,
             "reasoningEffort": effort,
         }))
+    }
+
+    #[cfg(feature = "official-plugins")]
+    pub(crate) fn live_thread_state(&self, thread: Uuid) -> Option<LiveThreadState> {
+        let db = self.database().ok()?;
+        let (title, cwd, updated_at, rollout_path, sandbox_raw, approval, model, effort): (
+            String,
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = db
+            .query_row(
+                &format!(
+                    "SELECT COALESCE(name,title),cwd,updated_at_ms,rollout_path,sandbox_policy,approval_mode,model,reasoning_effort FROM threads WHERE id=?1 AND {VISIBLE}"
+                ),
+                [thread.to_string()],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                    ))
+                },
+            )
+            .ok()?;
+        let sandbox = sandbox_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .unwrap_or(Value::Null);
+        let defaults = json!({
+            "title": title,
+            "sandbox": sandbox,
+            "approvalPolicy": approval,
+            "model": model,
+            "reasoningEffort": effort,
+        });
+        Some(LiveThreadState {
+            title,
+            cwd,
+            updated_at,
+            rollout_path: PathBuf::from(rollout_path.unwrap_or_default()),
+            defaults,
+        })
+    }
+
+    #[cfg(feature = "official-plugins")]
+    pub(crate) fn read_latest_messages(&self, id: Uuid, path: &Path) -> Result<Vec<Value>> {
+        if path.as_os_str().is_empty() {
+            return Ok(Vec::new());
+        }
+        let (messages, _) = self.read_page(&id.to_string(), path, None)?;
+        Ok(messages)
+    }
+
+    #[cfg(feature = "official-plugins")]
+    pub(crate) fn rollout_async_questions_incremental(
+        &self,
+        thread: Uuid,
+        path: &Path,
+        scanner: &mut crate::requests::RolloutQuestionScanner,
+    ) -> Vec<Value> {
+        if path.as_os_str().is_empty() {
+            return Vec::new();
+        }
+        let Ok(file) = self.open_rollout(path) else {
+            return Vec::new();
+        };
+        scanner.scan_file(&thread.to_string(), path, file)
     }
 
     #[cfg(feature = "official-plugins")]
@@ -946,6 +1111,8 @@ mod tests {
             home: home.path().to_owned(),
             host_key: "fixture".into(),
             queued: Default::default(),
+            global_cache: Default::default(),
+            db_cache: Default::default(),
             rollouts: Default::default(),
             replies: Default::default(),
         };
@@ -1288,5 +1455,13 @@ mod tests {
         assert_eq!(defaults["approvalPolicy"], "never");
         assert_eq!(defaults["model"], "gpt-6.2-astra");
         assert_eq!(defaults["reasoningEffort"], "ultra");
+        let live = history
+            .live_thread_state(thread)
+            .expect("live_thread_state returns combined row");
+        assert_eq!(live.title, "t");
+        assert_eq!(live.cwd, "/tmp");
+        assert_eq!(live.updated_at, 1000);
+        assert_eq!(live.rollout_path, PathBuf::from("sessions/a.jsonl"));
+        assert_eq!(live.defaults["model"], "gpt-6.2-astra");
     }
 }

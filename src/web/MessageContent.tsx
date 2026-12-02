@@ -7,7 +7,15 @@ import { codexDisplayMessage } from '../shared/codex-transcript';
 import { MemoryCitations } from './CodexTranscriptMetadata';
 import { DiffView } from './DiffView';
 const UserAttachments = lazy(() => import('./UserAttachments'));
-const RichMessage = lazy(() => import('./RichMessage'));
+type RichMessageComponent = typeof import('./RichMessage').default;
+const richMessageRef = shallowRef<RichMessageComponent | null>(null);
+let richMessageLoading: Promise<void> | null = null;
+function ensureRichMessage() {
+  if (richMessageRef.value) return;
+  richMessageLoading ??= import('./RichMessage').then((module) => {
+    richMessageRef.value = module.default;
+  });
+}
 
 export const transcriptContentPath = (threadId: string, messageId: string) =>
   `/threads/${encodeURIComponent(threadId)}/content?messageId=${encodeURIComponent(messageId)}`;
@@ -75,22 +83,22 @@ export const MessageContent = tsxComponent(function MessageContent(_props: {
         )}
         <div class="message-text" data-selection-translation={displayed.role !== 'tool' ? '' : undefined}>
           {displayed.role !== 'tool' || displayed.id.includes(':media:') ? (
-            <Suspense timeout={0}>
-              {{
-                fallback: () => displayed.text,
-                default: () => (
-                  <>
-                    <RichMessage
-                      preserveLineBreaks={displayed.role === 'user'}
-                      writingBlocks={codex && displayed.role === 'assistant'}
-                      text={displayed.text}
-                      threadId={threadId}
-                      streaming={streaming}
-                    />
-                  </>
-                ),
-              }}
-            </Suspense>
+            (() => {
+              const Rich = richMessageRef.value;
+              if (!Rich) {
+                ensureRichMessage();
+                return displayed.text;
+              }
+              return (
+                <Rich
+                  preserveLineBreaks={displayed.role === 'user'}
+                  writingBlocks={codex && displayed.role === 'assistant'}
+                  text={displayed.text}
+                  threadId={threadId}
+                  streaming={streaming}
+                />
+              );
+            })()
           ) : (
             displayed.text
           )}

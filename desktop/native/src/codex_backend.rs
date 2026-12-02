@@ -35,6 +35,7 @@ pub(crate) enum LiveTransport {
         supports_steer: bool,
         file_references: bool,
         app_server: bool,
+        live_stream: bool,
     },
     Follower,
 }
@@ -305,6 +306,11 @@ impl Backend {
 
     pub(crate) fn has_creation_tools(&self) -> bool {
         self.available().create_tools
+    }
+
+    pub(crate) fn prefers_bundled_first_turn(&self) -> bool {
+        let available = self.available();
+        !available.ipc_online && available.bundled_app_server && available.create_tools
     }
     pub(crate) fn configured(&self) -> bool {
         self.inner.is_some()
@@ -744,7 +750,7 @@ async fn poll_voice(
             return Ok(());
         }
         tokio::select! {
-            _ = sleep(Duration::from_millis(160)) => {}
+            _ = sleep(Duration::from_millis(100)) => {}
             _ = cancel.cancelled() => break,
         }
     }
@@ -787,7 +793,7 @@ async fn follow(
                 publish.send_replace(None);
                 known = None;
             }
-            _ = sleep(Duration::from_millis(160)) => {}
+            _ = sleep(Duration::from_millis(100)) => {}
         }
     }
     let _ = host
@@ -802,6 +808,15 @@ async fn follow(
 pub(crate) fn status(available: Availability, transport: Option<LiveTransport>) -> Value {
     let online = available.desktop && transport.is_some();
     let full_control = online && transport == Some(LiveTransport::Follower);
+    let live_app_server = online
+        && matches!(
+            transport,
+            Some(LiveTransport::AppTools {
+                live_stream: true,
+                ..
+            })
+        );
+    let interactive = full_control || live_app_server;
     let app_server = online
         && matches!(
             transport,
@@ -841,8 +856,8 @@ pub(crate) fn status(available: Availability, transport: Option<LiveTransport>) 
         "writesEnabled":connected,"reason":reason,
         "capabilities":{
             "send":online,"steer":steer,"interrupt":interrupt,"modelSettings":model_settings,
-            "questions":online,"approvals":full_control,"permissionRequests":full_control,
-            "openThread":open,"elicitationForms":full_control,
+            "questions":online,"approvals":interactive,"permissionRequests":interactive,
+            "openThread":open,"elicitationForms":interactive,
             "newThread":available.create,"queue":full_control,
             "renameThread":available.rename,"forkThread":available.fork,"forkFromTurn":available.fork_reply,
             "voice":available.voice,"voiceMode":available.voice.then_some("fork"),
@@ -937,6 +952,7 @@ mod connection_tests {
             supports_steer: true,
             file_references: true,
             app_server: false,
+            live_stream: false,
         };
         let live = status(available, Some(app_tools));
         assert_eq!(live["capabilities"]["send"], true);
@@ -944,6 +960,7 @@ mod connection_tests {
         assert_eq!(live["capabilities"]["interrupt"], false);
         assert_eq!(live["capabilities"]["queue"], false);
         assert_eq!(live["capabilities"]["modelSettings"], false);
+        assert_eq!(live["capabilities"]["approvals"], false);
         assert_eq!(
             info(available, Some(app_tools)).unwrap()["capabilities"]["attachments"]["state"],
             "supported"
@@ -952,6 +969,7 @@ mod connection_tests {
             supports_steer: true,
             file_references: true,
             app_server: true,
+            live_stream: false,
         };
         assert_eq!(status(available, Some(app_server))["capabilities"]["interrupt"], true);
         assert_eq!(
@@ -963,11 +981,33 @@ mod connection_tests {
             true
         );
         assert_eq!(
+            status(available, Some(app_server))["capabilities"]["approvals"],
+            false
+        );
+        let live_stream = LiveTransport::AppTools {
+            supports_steer: true,
+            file_references: true,
+            app_server: true,
+            live_stream: true,
+        };
+        assert_eq!(
+            status(available, Some(live_stream))["capabilities"]["approvals"],
+            true
+        );
+        assert_eq!(
+            status(available, Some(live_stream))["capabilities"]["permissionRequests"],
+            true
+        );
+        assert_eq!(
+            status(available, Some(live_stream))["capabilities"]["elicitationForms"],
+            true
+        );
+        assert_eq!(
             info(available, Some(app_server)).unwrap()["capabilities"]["respond"]["state"],
             "supported"
         );
         assert_eq!(
-            [app_tools, app_server, LiveTransport::Follower]
+            [app_tools, app_server, live_stream, LiveTransport::Follower]
                 .into_iter()
                 .max(),
             Some(LiveTransport::Follower)
@@ -976,6 +1016,7 @@ mod connection_tests {
             supports_steer: false,
             file_references: false,
             app_server: false,
+            live_stream: false,
         });
         assert_eq!(
             status(available, older_plugin)["capabilities"]["steer"],

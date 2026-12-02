@@ -62,11 +62,37 @@ function parseSafeHtmlImg(raw: string): Element | null {
   };
 }
 
+const EMPTY_PLUGINS: PluggableList = [];
+const processorCache = new WeakMap<PluggableList, WeakMap<PluggableList, ReturnType<typeof buildProcessor>>>();
+
+function buildProcessor(remarkPlugins: PluggableList, rehypePlugins: PluggableList) {
+  return unified()
+    .use(remarkParse)
+    .use(remarkPlugins)
+    .use(remarkRehype, { allowDangerousHtml: true })
+    .use(rehypePlugins)
+    .freeze();
+}
+
+function getProcessor(remarkPlugins: PluggableList, rehypePlugins: PluggableList) {
+  let byRehype = processorCache.get(remarkPlugins);
+  if (!byRehype) {
+    byRehype = new WeakMap();
+    processorCache.set(remarkPlugins, byRehype);
+  }
+  let processor = byRehype.get(rehypePlugins);
+  if (!processor) {
+    processor = buildProcessor(remarkPlugins, rehypePlugins);
+    byRehype.set(rehypePlugins, processor);
+  }
+  return processor;
+}
+
 export function renderMarkdown(
   source: string,
   {
-    remarkPlugins = [],
-    rehypePlugins = [],
+    remarkPlugins = EMPTY_PLUGINS,
+    rehypePlugins = EMPTY_PLUGINS,
     components = {},
     urlTransform = defaultUrlTransform,
   }: {
@@ -76,11 +102,7 @@ export function renderMarkdown(
     urlTransform?: (url: string) => string;
   } = {},
 ) {
-  const processor = unified()
-    .use(remarkParse)
-    .use(remarkPlugins)
-    .use(remarkRehype, { allowDangerousHtml: true })
-    .use(rehypePlugins);
+  const processor = getProcessor(remarkPlugins, rehypePlugins);
   const tree = processor.runSync(processor.parse(source));
   visit(tree, (node, index, parent) => {
     if (node.type === 'raw' && parent && index !== undefined) {

@@ -25,6 +25,12 @@ use uuid::Uuid;
 mod follow_frame;
 #[path = "desktop_projection.rs"]
 mod projection;
+#[path = "app_server_state.rs"]
+mod app_server_state;
+#[path = "app_server_stdio.rs"]
+mod app_server_stdio;
+#[path = "app_server_stream.rs"]
+mod app_server_stream;
 #[path = "app_server_tools.rs"]
 mod app_server_tools;
 #[path = "desktop_tools.rs"]
@@ -98,6 +104,7 @@ impl Desktop {
         let task = tokio::spawn(run_thread(
             self.endpoint.clone(),
             self.tools.clone(),
+            self.reply_fork.clone(),
             self.history.clone(),
             id,
             inputs,
@@ -374,6 +381,7 @@ struct Command {
 async fn run_thread(
     endpoint: Endpoint,
     tools: AppTools,
+    reply_fork: crate::reply_fork::ReplyFork,
     history: History,
     id: Uuid,
     mut commands: mpsc::Receiver<Command>,
@@ -382,7 +390,23 @@ async fn run_thread(
     loop {
         let result = match endpoint.open().await {
             Ok(stream) => follow(stream, &history, id, &mut commands, &updates).await,
-            Err(_) => desktop_tools::run(&endpoint, &tools, &history, id, &mut commands, &updates).await,
+            Err(_) => match app_server_stream::try_run(&history, id, &mut commands, &updates).await
+            {
+                Ok(true) => Ok(()),
+                Ok(false) => {
+                    desktop_tools::run(
+                        &endpoint,
+                        &tools,
+                        &reply_fork,
+                        &history,
+                        id,
+                        &mut commands,
+                        &updates,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            },
         };
         updates.send_replace(None);
         if result.is_ok() {

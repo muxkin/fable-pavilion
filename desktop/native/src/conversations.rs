@@ -72,6 +72,8 @@ pub enum Change {
         skill_ids: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         plugin_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        prefer_blank: bool,
     },
 }
 
@@ -175,6 +177,7 @@ impl Request {
                     files: Vec::new(),
                     skill_ids: self.skill_ids,
                     plugin_ids: self.plugin_ids,
+                    prefer_blank: false,
                 }
             }
             _ => anyhow::bail!("会话操作不支持"),
@@ -184,6 +187,12 @@ impl Request {
 }
 
 impl Change {
+    pub(crate) fn enable_bundled_first_turn(&mut self) {
+        if let Self::Create { prefer_blank, .. } = self {
+            *prefer_blank = true;
+        }
+    }
+
     pub(crate) fn first_turn(&self) -> Option<FirstTurn> {
         let Self::Create {
             prompt,
@@ -193,12 +202,14 @@ impl Change {
             plugin_ids,
             model,
             thinking,
+            prefer_blank,
             ..
         } = self
         else {
             return None;
         };
-        if skill_ids.is_empty() && plugin_ids.is_empty() && project_path.is_none() {
+        if skill_ids.is_empty() && plugin_ids.is_empty() && project_path.is_none() && !*prefer_blank
+        {
             return None;
         }
         Some(FirstTurn {
@@ -302,6 +313,7 @@ impl Change {
                 files,
                 skill_ids,
                 plugin_ids,
+                prefer_blank,
             } => {
                 if model.is_some() || thinking.is_some() {
                     let valid = desktop.models().await.ok().is_some_and(|catalog| {
@@ -324,7 +336,11 @@ impl Change {
                         );
                     }
                 }
-                if !skill_ids.is_empty() || !plugin_ids.is_empty() || project_path.is_some() {
+                if !skill_ids.is_empty()
+                    || !plugin_ids.is_empty()
+                    || project_path.is_some()
+                    || prefer_blank
+                {
                     if !desktop.reply_fork.supports_blank() || !tools.catalog().has(Tool::Open) {
                         return Outcome::Rejected("此 Codex 桌面版本暂不支持自定义文件夹或新会话工具".into());
                     }

@@ -164,6 +164,104 @@ impl Response {
     }
 
     #[cfg(feature = "official-plugins")]
+    fn build_permissions_payload(&self, params: &Value) -> Result<Value> {
+        let ids = self.permission_ids.as_deref().context("缺少权限选择")?;
+        let choices = permission_options(&params["permissions"]);
+        ensure!(
+            ids.len() <= 100
+                && ids
+                    .iter()
+                    .all(|id| choices.iter().any(|choice| &choice.id == id)),
+            "不能授予未请求的权限"
+        );
+        let mut permissions = json!({});
+        for choice in choices
+            .into_iter()
+            .filter(|choice| ids.contains(&choice.id))
+        {
+            if let Some(child) = choice.child {
+                let list = &mut permissions[choice.key][child];
+                if list.is_null() {
+                    *list = json!([]);
+                }
+                list.as_array_mut().unwrap().push(choice.value);
+            } else {
+                permissions[choice.key] = choice.value;
+            }
+        }
+        Ok(json!({"permissions":permissions,"scope":self.scope.as_deref().unwrap_or("turn")}))
+    }
+
+    #[cfg(feature = "official-plugins")]
+    fn build_elicitation_payload(&self, params: &Value) -> Result<Value> {
+        let action = self
+            .action
+            .as_deref()
+            .filter(|value| matches!(*value, "accept" | "decline" | "cancel"))
+            .context("表单选择无效")?;
+        let content = if action == "accept" && params["mode"] != "url" {
+            let content = json!(self.content.as_ref().context("缺少表单内容")?);
+            ensure!(content.to_string().len() <= 100_000, "表单内容过大");
+            let validator = jsonschema::options()
+                .should_validate_formats(true)
+                .build(&params["requestedSchema"])
+                .map_err(|_| anyhow::anyhow!("无法验证此表单，请在桌面完成"))?;
+            ensure!(validator.is_valid(&content), "表单内容与请求格式不符");
+            content
+        } else {
+            ensure!(self.content.is_none(), "该操作不接受表单数据");
+            Value::Null
+        };
+        Ok(json!({"action":action,"content":content}))
+    }
+
+    #[cfg(feature = "official-plugins")]
+    pub fn app_server_response(&self, view: &View) -> Result<(Value, Value)> {
+        let shown = view.thread["requests"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|request| request["id"] == self.target_request_id)
+            .context("此请求已处理或过期")?;
+        ensure!(
+            shown["turnId"] == self.expected_turn_id
+                && shown["fingerprint"] == self.expected_fingerprint
+                && shown["actionable"] == true,
+            "请求内容已变化，请重新核对"
+        );
+        let request = view
+            .pending
+            .iter()
+            .find(|raw| request_id(raw).as_deref() == Some(&self.target_request_id))
+            .context("此请求已处理或过期")?;
+        let params = &request["params"];
+        let payload = match request["method"].as_str() {
+            Some("item/tool/requestUserInput") => {
+                let answers = self.checked_answers(shown)?;
+                json!({"answers": answers.into_iter().map(|(id, values)| (id.to_owned(), json!({"answers":values}))).collect::<Map<_,_>>()})
+            }
+            Some("item/commandExecution/requestApproval" | "item/fileChange/requestApproval") => {
+                let decision = self.decision.as_deref().context("缺少审批决定")?;
+                ensure!(
+                    shown["decisions"]
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(|item| item == decision)),
+                    "当前审批不允许此选择"
+                );
+                json!({"decision": decision})
+            }
+            Some("item/permissions/requestApproval") => self.build_permissions_payload(params)?,
+            Some("mcpServer/elicitation/request") => {
+                let mut payload = self.build_elicitation_payload(params)?;
+                payload["_meta"] = Value::Null;
+                payload
+            }
+            _ => bail!("请在桌面处理此请求"),
+        };
+        Ok((request["id"].clone(), payload))
+    }
+
+    #[cfg(feature = "official-plugins")]
     pub fn native(&self, id: Uuid, view: &View) -> Result<(&'static str, u32, Value)> {
         let shown = view.thread["requests"]
             .as_array()
@@ -226,53 +324,11 @@ impl Response {
                 }
             }
             Some("item/permissions/requestApproval") => {
-                let ids = self.permission_ids.as_deref().context("缺少权限选择")?;
-                let choices = permission_options(&params["permissions"]);
-                ensure!(
-                    ids.len() <= 100
-                        && ids
-                            .iter()
-                            .all(|id| choices.iter().any(|choice| &choice.id == id)),
-                    "不能授予未请求的权限"
-                );
-                let mut permissions = json!({});
-                for choice in choices
-                    .into_iter()
-                    .filter(|choice| ids.contains(&choice.id))
-                {
-                    if let Some(child) = choice.child {
-                        let list = &mut permissions[choice.key][child];
-                        if list.is_null() {
-                            *list = json!([]);
-                        }
-                        list.as_array_mut().unwrap().push(choice.value);
-                    } else {
-                        permissions[choice.key] = choice.value;
-                    }
-                }
-                body["response"] = json!({"permissions":permissions,"scope":self.scope.as_deref().unwrap_or("turn")});
+                body["response"] = self.build_permissions_payload(params)?;
                 "thread-follower-permissions-request-approval-response"
             }
             Some("mcpServer/elicitation/request") => {
-                let action = self
-                    .action
-                    .as_deref()
-                    .filter(|value| matches!(*value, "accept" | "decline" | "cancel"))
-                    .context("表单选择无效")?;
-                let content = if action == "accept" && params["mode"] != "url" {
-                    let content = json!(self.content.as_ref().context("缺少表单内容")?);
-                    ensure!(content.to_string().len() <= 100_000, "表单内容过大");
-                    let validator = jsonschema::options()
-                        .should_validate_formats(true)
-                        .build(&params["requestedSchema"])
-                        .map_err(|_| anyhow::anyhow!("无法验证此表单，请在桌面完成"))?;
-                    ensure!(validator.is_valid(&content), "表单内容与请求格式不符");
-                    content
-                } else {
-                    ensure!(self.content.is_none(), "该操作不接受表单数据");
-                    Value::Null
-                };
-                body["response"] = json!({"action":action,"content":content});
+                body["response"] = self.build_elicitation_payload(params)?;
                 "thread-follower-submit-mcp-server-elicitation-response"
             }
             Some("item/plan/requestImplementation") => {
@@ -505,6 +561,43 @@ mod approval_tests {
             normalize(&request, &[&second])["fingerprint"]
         );
     }
+
+    #[test]
+    fn app_server_response_maps_command_file_and_human_command_approvals() -> Result<()> {
+        let id = Uuid::new_v4();
+        let request = json!({
+            "id": 77,
+            "method": "item/commandExecution/requestApproval",
+            "params": {
+                "kind": "humanCommand",
+                "itemId": "cmd-human",
+                "turnId": "turn-1",
+                "command": "rm -rf build",
+                "cwd": "/work",
+                "availableDecisions": ["accept", "decline", "cancel"]
+            }
+        });
+        let shown = normalize(&request, &[]);
+        assert_eq!(shown["actionable"], true);
+        let mut view: View = serde_json::from_value(json!({
+            "thread": {"requests": [shown]},
+            "messages": [],
+            "turns": [],
+            "epoch": id,
+        }))?;
+        view.pending.push(request);
+        let response: Response = serde_json::from_value(json!({
+            "requestId": Uuid::new_v4(),
+            "targetRequestId": "77",
+            "expectedTurnId": "turn-1",
+            "expectedFingerprint": shown["fingerprint"],
+            "decision": "accept",
+        }))?;
+        let (raw_id, payload) = response.app_server_response(&view)?;
+        assert_eq!(raw_id, json!(77));
+        assert_eq!(payload, json!({"decision": "accept"}));
+        Ok(())
+    }
 }
 
 #[cfg(feature = "official-plugins")]
@@ -601,7 +694,8 @@ pub fn normalize(request: &Value, items: &[&Value]) -> Value {
     // A callback can approve a subcommand or terminal input, not the whole item.
     let use_command_item = method == Some("item/commandExecution/requestApproval")
         && p["approvalId"].is_null()
-        && (p["kind"].is_null() || p["kind"] == "command");
+        && (p["kind"].is_null()
+            || matches!(p["kind"].as_str(), Some("command" | "humanCommand")));
     let review_field = match method {
         Some("item/commandExecution/requestApproval") => Some("command"),
         Some("item/fileChange/requestApproval") => Some("changes"),
@@ -897,42 +991,88 @@ pub fn asynchronous(turns: &[&Value]) -> Vec<Value> {
 }
 
 #[cfg(feature = "official-plugins")]
-pub fn rollout_async_questions(thread: &str, mut reader: impl std::io::BufRead) -> Vec<Value> {
-    let mut pending: BTreeMap<String, (String, Vec<Value>)> = BTreeMap::new();
-    let mut answered: HashSet<String> = HashSet::new();
-    let mut seen_turns: HashSet<String> = HashSet::new();
-    let mut record = |text: &str| {
+#[derive(Default)]
+pub struct RolloutQuestionScanner {
+    path: Option<std::path::PathBuf>,
+    offset: u64,
+    pending: BTreeMap<String, (String, Vec<Value>)>,
+    answered: HashSet<String>,
+    seen_turns: HashSet<String>,
+}
+
+#[cfg(feature = "official-plugins")]
+impl RolloutQuestionScanner {
+    pub fn scan_file(
+        &mut self,
+        thread: &str,
+        path: &std::path::Path,
+        mut file: std::fs::File,
+    ) -> Vec<Value> {
+        use std::io::{Seek, SeekFrom};
+        let Ok(len) = file.metadata().map(|meta| meta.len()) else {
+            return Vec::new();
+        };
+        let same_file = self.path.as_deref() == Some(path) && len >= self.offset;
+        if !same_file {
+            self.path = Some(path.to_path_buf());
+            self.offset = 0;
+            self.pending.clear();
+            self.answered.clear();
+            self.seen_turns.clear();
+        }
+        if len > self.offset && file.seek(SeekFrom::Start(self.offset)).is_ok() {
+            let mut reader = std::io::BufReader::new(file);
+            self.offset += self.scan_reader(thread, &mut reader);
+        }
+        self.snapshot()
+    }
+
+    fn scan_reader(&mut self, thread: &str, reader: &mut impl std::io::BufRead) -> u64 {
+        let mut consumed = 0u64;
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let Ok(read) = reader.read_until(b'\n', &mut line) else {
+                break;
+            };
+            if read == 0 {
+                break;
+            }
+            if !line.ends_with(b"\n") {
+                // Leave incomplete trailing line for the next incremental scan.
+                break;
+            }
+            consumed += read as u64;
+            let Ok(raw) = std::str::from_utf8(&line) else {
+                continue;
+            };
+            if !raw.contains("\"questions\"")
+                && !raw.contains("send_user_message_question_reply")
+                && !raw.contains("\"UserMessage\"")
+                && !raw.contains("\"FunctionCallOutput\"")
+                && !raw.contains("codex_delegation")
+            {
+                continue;
+            }
+            let Ok(entry) = serde_json::from_str::<Value>(raw) else {
+                continue;
+            };
+            self.ingest_entry(thread, &entry);
+        }
+        consumed
+    }
+
+    fn record_replies(&mut self, text: &str) -> bool {
         let rows = replies(text);
         for row in &rows {
             if let Some(id) = row["questionItemId"].as_str() {
-                answered.insert(id.to_owned());
+                self.answered.insert(id.to_owned());
             }
         }
         !rows.is_empty()
-    };
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let Ok(read) = reader.read_until(b'\n', &mut line) else {
-            break;
-        };
-        if read == 0 {
-            break;
-        }
-        let Ok(raw) = std::str::from_utf8(&line) else {
-            continue;
-        };
-        if !raw.contains("\"questions\"")
-            && !raw.contains("send_user_message_question_reply")
-            && !raw.contains("\"UserMessage\"")
-            && !raw.contains("\"FunctionCallOutput\"")
-            && !raw.contains("codex_delegation")
-        {
-            continue;
-        }
-        let Ok(entry) = serde_json::from_str::<Value>(raw) else {
-            continue;
-        };
+    }
+
+    fn ingest_entry(&mut self, thread: &str, entry: &Value) {
         if entry["type"] == "response_item"
             && entry["payload"]["type"] == "message"
             && entry["payload"]["role"] == "user"
@@ -940,14 +1080,14 @@ pub fn rollout_async_questions(thread: &str, mut reader: impl std::io::BufRead) 
             if let Some(parts) = entry["payload"]["content"].as_array() {
                 for part in parts {
                     if let Some(text) = part["text"].as_str() {
-                        record(text);
+                        self.record_replies(text);
                     }
                 }
             }
-            continue;
+            return;
         }
         if entry["type"] != "event_msg" || entry["payload"]["type"] != "item_completed" {
-            continue;
+            return;
         }
         let turn_id = entry["payload"]["turn_id"].as_str().unwrap_or_default();
         let item = &entry["payload"]["item"];
@@ -960,39 +1100,39 @@ pub fn rollout_async_questions(thread: &str, mut reader: impl std::io::BufRead) 
                     .filter_map(|part| part["text"].as_str())
                     .collect::<Vec<_>>()
                     .join("\n");
-                let had_reply = record(&text);
+                let had_reply = self.record_replies(&text);
                 if !had_reply
                     && !text.trim().is_empty()
                     && !turn_id.is_empty()
-                    && seen_turns.insert(turn_id.to_owned())
+                    && self.seen_turns.insert(turn_id.to_owned())
                 {
-                    pending.clear();
+                    self.pending.clear();
                 }
             }
             Some("FunctionCallOutput") => {
                 if let Some(text) = crate::codex_live::delegated_input(item, thread) {
-                    let had_reply = record(&text);
+                    let had_reply = self.record_replies(&text);
                     if !had_reply
                         && !text.trim().is_empty()
                         && !turn_id.is_empty()
-                        && seen_turns.insert(turn_id.to_owned())
+                        && self.seen_turns.insert(turn_id.to_owned())
                     {
-                        pending.clear();
+                        self.pending.clear();
                     }
                 }
             }
             Some("AgentMessage") => {
                 if !turn_id.is_empty() {
-                    seen_turns.insert(turn_id.to_owned());
+                    self.seen_turns.insert(turn_id.to_owned());
                 }
                 let Some(item_id) = item["id"].as_str() else {
-                    continue;
+                    return;
                 };
                 let Some(rows) = item["questions"]
                     .as_array()
                     .filter(|rows| (1..=20).contains(&rows.len()))
                 else {
-                    continue;
+                    return;
                 };
                 let questions: Vec<_> = rows
                     .iter()
@@ -1015,35 +1155,50 @@ pub fn rollout_async_questions(thread: &str, mut reader: impl std::io::BufRead) 
                     })
                     .collect();
                 if questions.len() == rows.len() {
-                    pending.insert(item_id.to_owned(), (turn_id.to_owned(), questions));
+                    self.pending
+                        .insert(item_id.to_owned(), (turn_id.to_owned(), questions));
                 }
             }
             _ => {}
         }
     }
-    pending
-        .into_iter()
-        .filter_map(|(item, (turn, mut questions))| {
-            questions.retain(|question| {
-                question["id"]
-                    .as_str()
-                    .is_some_and(|id| !answered.contains(id))
-            });
-            if questions.is_empty() || json!(questions).to_string().len() > 100_000 {
-                return None;
-            }
-            Some(json!({
-                "id": format!("async:{item}"),
-                "turnId": turn,
-                "kind": "async-question",
-                "title": "Codex 需要你的回答",
-                "description": "",
-                "actionable": true,
-                "questions": questions,
-                "fingerprint": hash(&json!([turn, item, questions]).to_string()),
-            }))
-        })
-        .collect()
+
+    fn snapshot(&self) -> Vec<Value> {
+        self.pending
+            .iter()
+            .filter_map(|(item, (turn, questions))| {
+                let remaining: Vec<_> = questions
+                    .iter()
+                    .filter(|question| {
+                        question["id"]
+                            .as_str()
+                            .is_some_and(|id| !self.answered.contains(id))
+                    })
+                    .cloned()
+                    .collect();
+                if remaining.is_empty() || json!(remaining).to_string().len() > 100_000 {
+                    return None;
+                }
+                Some(json!({
+                    "id": format!("async:{item}"),
+                    "turnId": turn,
+                    "kind": "async-question",
+                    "title": "Codex 需要你的回答",
+                    "description": "",
+                    "actionable": true,
+                    "questions": remaining,
+                    "fingerprint": hash(&json!([turn, item, remaining]).to_string()),
+                }))
+            })
+            .collect()
+    }
+}
+
+#[cfg(feature = "official-plugins")]
+pub fn rollout_async_questions(thread: &str, mut reader: impl std::io::BufRead) -> Vec<Value> {
+    let mut scanner = RolloutQuestionScanner::default();
+    scanner.scan_reader(thread, &mut reader);
+    scanner.snapshot()
 }
 
 #[cfg(all(test, feature = "official-plugins"))]
@@ -1162,5 +1317,61 @@ mod rollout_question_tests {
         });
         let delegated_next_rollout = format!("{ask}\n{delegated_next_turn}\n");
         assert!(rollout_async_questions("thread-1", delegated_next_rollout.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn incremental_rollout_scanner_tracks_appends_and_resets_on_truncation() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let ask = json!({
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "turn_id": "turn-1",
+                "item": {
+                    "type": "AgentMessage",
+                    "id": "call_inc",
+                    "delivery": "async",
+                    "questions": [{"title": "Proceed?", "options": ["Yes", "No"]}]
+                }
+            }
+        });
+        std::fs::write(&path, format!("{ask}\n")).unwrap();
+        let mut scanner = RolloutQuestionScanner::default();
+        let first = scanner.scan_file("thread-1", &path, std::fs::File::open(&path).unwrap());
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0]["id"], "async:call_inc");
+
+        // Appending a reply clears the question incrementally without re-reading earlier bytes.
+        let reply_text = format!(
+            "{PREFIX}{}{SUFFIX}",
+            json!([{
+                "questionItemId": json!(["request_user_input_async", "call_inc", 0]).to_string(),
+                "question": "Proceed?",
+                "answer": "Yes"
+            }])
+        );
+        let reply = json!({
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "turn_id": "turn-1",
+                "item": {
+                    "type": "UserMessage",
+                    "content": [{"type": "text", "text": reply_text}]
+                }
+            }
+        });
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "{reply}").unwrap();
+        drop(file);
+        let second = scanner.scan_file("thread-1", &path, std::fs::File::open(&path).unwrap());
+        assert!(second.is_empty());
+
+        // Truncating back to only the question resets the scanner offset and re-surfaces it.
+        std::fs::write(&path, format!("{ask}\n")).unwrap();
+        let third = scanner.scan_file("thread-1", &path, std::fs::File::open(&path).unwrap());
+        assert_eq!(third.len(), 1);
     }
 }

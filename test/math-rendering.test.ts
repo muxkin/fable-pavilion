@@ -52,3 +52,43 @@ it('escapes raw HTML and filters unsafe Markdown URLs', async () => {
   expect(html).toMatch(/<a href(?:="")?>example<\/a>/);
   expect(html).not.toContain('href="javascript:');
 });
+
+it('reuses cached unified processors safely across repeated math renders', async () => {
+  const remarkPlugins = [remarkMath, remarkChemicalFormulas];
+  const rehypePlugins = [[rehypeKatex, { trust: false }]] as const;
+  const renderCached = (source: string) =>
+    renderToString(
+      createSSRApp({
+        render: () =>
+          renderMarkdown(markdownSource(source), {
+            remarkPlugins,
+            rehypePlugins: rehypePlugins as any,
+          }),
+      }),
+    );
+  const [first, second] = await Promise.all([
+    renderCached(String.raw`$\sum_{n=1}^{\infty} \frac{1}{n^2} = \frac{\pi^2}{6}$`),
+    renderCached(String.raw`H₂O and $\int_0^1 x^2\,dx = \frac{1}{3}$`),
+  ]);
+  expect(first).toContain('katex');
+  expect(first).toContain('<mfrac>');
+  expect(second).toContain('chemical-formula');
+  expect(second).toContain('katex');
+});
+
+it('renders multi-line $$...$$ formulas cleanly without swallowing following markdown into katex-error', async () => {
+  const source = String.raw`- intro：
+
+$$P_{\mathcal{V}}^\perp(\Lambda) = P_{\mathcal{V}}^\perp\!\Bigg(\left(
+-\frac{3}{2}\,\mu_{\le U}^{*2}*(\tau_2\cdot\log)
+\right)\!\Bigg|_I.$$
+
+**零 Type I 项！**
+
+#### 2. Next section`;
+  const html = await render(source);
+  expect(html).not.toContain('katex-error');
+  expect(html).toContain('katex-display');
+  expect(html).toContain('<strong>零 Type I 项！</strong>');
+  expect(html).toContain('<h4>2. Next section</h4>');
+});

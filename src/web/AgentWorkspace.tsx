@@ -1,6 +1,6 @@
 import { tsxComponent } from './tsx-component';
 import { defineAsyncComponent, onScopeDispose, shallowRef, watch } from 'vue';
-import { watchRender, writeRef, useExternalSnapshot } from './render-effects';
+import { memoizeRender, watchRender, writeRef, useExternalSnapshot } from './render-effects';
 import { UsagePanel } from './UsagePanel';
 import { uploadItems, type UploadItem } from './UploadProgress';
 import { ConversationHeader } from './shell/ConversationHeader';
@@ -31,7 +31,7 @@ import { ModelSettings, modelLabel, settingsUpdate, type ModelUpdate } from './M
 import { RequestCards, type RequestResponse } from './RequestCards';
 import { NewConversation, type NewConversationInput } from './NewConversation';
 import { FolderPickerDialog } from './FolderPickerDialog';
-import { SwarmAccessProvider, type SwarmOpenOptions } from './SwarmAccess';
+import { SwarmAccessProvider, type SwarmAccess, type SwarmOpenOptions } from './SwarmAccess';
 import { TranscriptMessages } from './TranscriptMessages';
 import { TurnNavigation } from './TurnNavigation';
 import { ThreadTools } from './ThreadTools';
@@ -145,6 +145,11 @@ export default tsxComponent(function AgentWorkspace(_props: {
     open: false,
   });
   const setSwarmDialog = writeRef(swarmDialogState);
+  const stableSwarmAccess: SwarmAccess = {
+    openSwarm: (options) => setSwarmDialog({ open: true, ...(options ?? {}) }),
+  };
+  const readAgentProp = memoizeRender();
+  const readForkHandler = memoizeRender();
   const newProjectState = shallowRef<string>();
   const setNewProject = writeRef(newProjectState);
   const newDirtyState = shallowRef(false);
@@ -1855,33 +1860,28 @@ export default tsxComponent(function AgentWorkspace(_props: {
                       <p class="muted center">{stream ? '正在读取会话…' : '连接电脑后可读取会话'}</p>
                     ))}
                   <SwarmAccessProvider
-                    value={
-                      antigravity && selected && selected.id !== 'new'
-                        ? {
-                            openSwarm: (options) =>
-                              setSwarmDialog({ open: true, ...(options ?? {}) }),
-                          }
-                        : null
-                    }
+                    value={antigravity && selected && selected.id !== 'new' ? stableSwarmAccess : null}
                   >
                     <TranscriptMessages
-                      agent={{ name: agentName }}
+                      agent={readAgentProp(() => ({ name: agentName }), [agentName])}
                       messages={messages}
                       threadId={selected.id}
                       activeTurnId={view?.activeTurnId}
                       requests={view?.requests}
                       codex={codex}
-                      onFork={
-                        status?.capabilities.forkFromTurn
-                          ? (lastTurnId) =>
-                              setThreadAction({
-                                kind: 'fork',
-                                threadId: selected.id,
-                                title: selected.title,
-                                lastTurnId,
-                              })
-                          : undefined
-                      }
+                      onFork={readForkHandler(
+                        () =>
+                          status?.capabilities.forkFromTurn
+                            ? (lastTurnId: string) =>
+                                setThreadAction({
+                                  kind: 'fork',
+                                  threadId: selected.id,
+                                  title: selected.title,
+                                  lastTurnId,
+                                })
+                            : undefined,
+                        [status?.capabilities.forkFromTurn, selected.id, selected.title],
+                      )}
                       forkDisabled={!stream || busy || pending}
                     />
                   </SwarmAccessProvider>

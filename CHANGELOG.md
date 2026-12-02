@@ -1,5 +1,19 @@
 # 更新记录
 
+## 1.0.17 — 2026-12-02
+
+- **工作台长公式会话性能与崩溃修复**：
+  - 缓存 `math-plugins` 与冻结后的 `unified()` Markdown/KaTeX 处理器，移除逐消息 `<Suspense>` 异步壳并拆分带显式 props 的 `TranscriptMessageRow`，同时将 `TurnNavigation` 的 `ResizeObserver` 收敛到容器节点、延迟 `sync-store` 的同步序列化统计，解决切换含数百条数学公式的长会话时浏览器触发 `STATUS_BREAKPOINT` 崩溃的问题。
+- **多行块级公式 `$$...$$` 渲染修复**：
+  - 在 `markdownSource` 中规范化开闭 `$$` 与公式内容同行的多行及行内块级公式（保留代码块、行内代码、转义 `\$`、相邻 `$...$` 与表格单行公式），避免 `remark-math` 丢弃公式首行或未闭合吞噬后续整段 Markdown 导致大面积红色 KaTeX 报错。
+- **Codex 默认桌面模式远程命令审批与同步提速**：
+  - 配合 Rust 桌面适配器 1.0.17 的内置按需 `codex app-server --listen stdio://` 实时执行引擎，无需切换 Codex 桌面为共享 daemon 模式即可在工作台实时流式接收消息并双向审批命令、文件变更、权限请求、提问与 MCP 表单。
+
+## Rust 桌面适配器 1.0.17 — 2026-12-02
+
+- **Codex 内置按需 stdio App Server 实时流与双向命令审批**：新增 `app_server_stdio.rs`、`app_server_state.rs` 与 `app_server_stream.rs`，在旧版 IPC 不可用时无需将 Codex 桌面切至共享 daemon 模式：工作台新建会话或向桌面未占用会话（`notLoaded`）发消息时自动拉起同版本内置 `codex app-server --listen stdio://` 实时订阅，支持 <50ms 增量流、命令/文件/权限/提问/表单双向审批、运行中 `steer`/`interrupt` 及模型/权限设置，回合空闲 8 秒后自动关闭子进程释放 `thread-writer-locks`；若遇写锁占用则无损回退至桌面工具，并保留对共享 App Server 控制套接字已加载会话的 WebSocket 实时订阅。
+- **Codex 同步及时性与插件低负载优化**：`codex_service.rs` 将周期性 `codex/refresh` 探测改为后台异步执行并对旧版 `ipc.sock` 失败增加 30 秒冷却，消除单管道队头阻塞；`desktop_tools.rs` 采用 250ms/1200ms 自适应轮询并叠加 `read_thread` 进行中回合实时条目；`codex.rs` 与 `requests.rs` 增加 SQLite 路径/视图缓存、`.codex-global-state.json` `(mtime, size)` 缓存、单次 `live_thread_state()` 查询及增量 `RolloutQuestionScanner`。
+
 ## 1.0.16 — 2026-12-01
 
 - **移动端切后台唤醒与双链路订阅恢复加固**：

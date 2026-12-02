@@ -46,7 +46,7 @@ export const TurnNavigation = tsxComponent(function TurnNavigation(_props: {
       };
       const observer = new ResizeObserver(schedule);
       observer.observe(root);
-      root.querySelectorAll('.message, .activity-group').forEach((node) => observer.observe(node));
+      if (root.firstElementChild) observer.observe(root.firstElementChild);
       root.addEventListener('scroll', schedule, { passive: true });
       schedule();
       return () => {
@@ -54,7 +54,7 @@ export const TurnNavigation = tsxComponent(function TurnNavigation(_props: {
         observer.disconnect();
         root.removeEventListener('scroll', schedule);
       };
-    }, [turns, transcript]);
+    }, [turns.length, turns[0]?.id, turns.at(-1)?.id, transcript]);
     watchActive2(() => {
       const root = marks.value;
       const selected = root?.querySelector<HTMLElement>('[aria-current="step"]');

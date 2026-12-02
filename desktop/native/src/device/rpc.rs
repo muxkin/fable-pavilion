@@ -952,6 +952,8 @@ impl DeviceSession {
                 connector.has_creation_tools(),
                 "此 Codex 实例不支持新会话工具"
             );
+        } else if connector.prefers_bundled_first_turn() {
+            change.enable_bundled_first_turn();
         }
         let (thread, live) = if method == "thread.create" && call["params"]["id"] == "new" {
             ("new".to_owned(), None)

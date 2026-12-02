@@ -105,6 +105,10 @@ impl ReplyFork {
         self.capabilities().blank
     }
 
+    pub(crate) async fn cli_path(&self) -> Option<PathBuf> {
+        self.executable().await.map(|exe| exe.path)
+    }
+
     fn capabilities(&self) -> Capabilities {
         self.checked
             .read()

@@ -181,6 +181,41 @@ const CodeBlock = tsxComponent(function CodeBlock(_props: {
 });
 export { Media } from './MediaAttachment';
 export { FileAttachment as LocalLink } from './FileAttachment';
+type MathPlugins = typeof import('./math-plugins').default;
+let cachedMathPlugins: MathPlugins | null = null;
+let loadingMathPlugins: Promise<MathPlugins> | null = null;
+function loadMathPlugins(): Promise<MathPlugins> {
+  if (cachedMathPlugins) return Promise.resolve(cachedMathPlugins);
+  return (loadingMathPlugins ??= import('./math-plugins').then((module) => {
+    cachedMathPlugins = module.default;
+    return cachedMathPlugins;
+  }));
+}
+
+const baseRemarkPlugins = [remarkFileCitations, remarkGfm, remarkChemicalFormulas];
+const breakRemarkPlugins = [remarkUserBreaks, remarkFileCitations, remarkGfm, remarkChemicalFormulas];
+const emptyRehypePlugins: never[] = [];
+const mathPluginCache = new WeakMap<
+  MathPlugins,
+  {
+    remarkBase: unknown[];
+    remarkBreak: unknown[];
+    rehype: unknown[];
+  }
+>();
+function getMathPluginLists(math: MathPlugins) {
+  let entry = mathPluginCache.get(math);
+  if (!entry) {
+    entry = {
+      remarkBase: [...baseRemarkPlugins, math.remarkMath],
+      remarkBreak: [...breakRemarkPlugins, math.remarkMath],
+      rehype: [[math.rehypeKatex, { throwOnError: false, strict: 'ignore', trust: false }], math.rehypeMathCopy],
+    };
+    mathPluginCache.set(math, entry);
+  }
+  return entry;
+}
+
 export default tsxComponent(function RichMessage(_props: {
   text: string;
   threadId: string;
@@ -191,11 +226,12 @@ export default tsxComponent(function RichMessage(_props: {
   siblingFiles?: ReadonlyArray<SiblingAttachment>;
   resolveLocalAsset?: LocalAssetResolver;
 }) {
-  const mathState = shallowRef<typeof import('./math-plugins').default | null>(null);
+  const mathState = shallowRef<MathPlugins | null>(cachedMathPlugins);
   const setMath = writeRef(mathState);
   const swarmAccess = useSwarmAccess();
   const readComponents = memoizeRender();
   const readParts = memoizeRender();
+  const readRendered = memoizeRender();
   const watchMath = watchRender();
   return ({
     text,
@@ -208,10 +244,10 @@ export default tsxComponent(function RichMessage(_props: {
     resolveLocalAsset,
   }) => {
     const safeText = typeof text === 'string' ? text : '';
-    const math = mathState.value;
+    const math = mathState.value ?? cachedMathPlugins;
     watchMath(() => {
-      if (/\$|\\[[(]/.test(safeText)) void import('./math-plugins').then((module) => setMath(module.default));
-    }, [safeText]);
+      if (!math && /\$|\\[[(]/.test(safeText)) void loadMathPlugins().then((loaded) => setMath(loaded));
+    }, [safeText, !!math]);
     const components = readComponents<MarkdownComponents>(
       () => ({
         pre: ({ children }) => <>{children}</>,
@@ -335,18 +371,19 @@ export default tsxComponent(function RichMessage(_props: {
       }),
       [threadId, streaming, documentPath, siblingFiles, resolveLocalAsset, swarmAccess.value],
     );
+    const mathLists = math ? getMathPluginLists(math) : null;
+    const remarkPlugins = mathLists
+      ? preserveLineBreaks
+        ? mathLists.remarkBreak
+        : mathLists.remarkBase
+      : preserveLineBreaks
+        ? breakRemarkPlugins
+        : baseRemarkPlugins;
+    const rehypePlugins = mathLists ? mathLists.rehype : emptyRehypePlugins;
     function renderText(value: string) {
       return renderMarkdown(markdownSource(value), {
-        remarkPlugins: [
-          ...(preserveLineBreaks ? [remarkUserBreaks] : []),
-          remarkFileCitations,
-          remarkGfm,
-          remarkChemicalFormulas,
-          ...(math ? [math.remarkMath] : []),
-        ],
-        rehypePlugins: math
-          ? [[math.rehypeKatex, { throwOnError: false, strict: 'ignore', trust: false }], math.rehypeMathCopy]
-          : [],
+        remarkPlugins: remarkPlugins as Parameters<typeof renderMarkdown>[1] extends { remarkPlugins?: infer R } ? R : never,
+        rehypePlugins: rehypePlugins as Parameters<typeof renderMarkdown>[1] extends { rehypePlugins?: infer H } ? H : never,
         urlTransform: (url) =>
           url.startsWith('sidecar://') || localReference(url) || isBareRelativeAssetPath(url)
             ? url
@@ -355,13 +392,9 @@ export default tsxComponent(function RichMessage(_props: {
       });
     }
     const parts = writingBlocks ? readParts(() => splitWritingBlocks(safeText), [safeText]) : undefined;
-    return (
-      <div
-        class="markdown"
-        onClick={math ? (event) => math.copyFormulaFromEvent(event) : undefined}
-        onKeydown={math ? (event) => math.copyFormulaFromEvent(event) : undefined}
-      >
-        {parts
+    const body = readRendered(
+      () =>
+        parts
           ? parts.map((part, index) =>
               part.kind === 'writing' ? (
                 <WritingBlock key={index} block={part} renderText={renderText} />
@@ -369,7 +402,16 @@ export default tsxComponent(function RichMessage(_props: {
                 renderText(part.text)
               ),
             )
-          : renderText(safeText)}
+          : renderText(safeText),
+      [safeText, math, preserveLineBreaks, writingBlocks, parts, components],
+    );
+    return (
+      <div
+        class="markdown"
+        onClick={math ? (event) => math.copyFormulaFromEvent(event) : undefined}
+        onKeydown={math ? (event) => math.copyFormulaFromEvent(event) : undefined}
+      >
+        {body}
       </div>
     );
   };

@@ -80,6 +80,31 @@ impl AppServer {
     }
 
     pub(crate) async fn connect(home: &Path) -> Result<Self> {
+        Self::connect_with(
+            home,
+            "agent_space_goal",
+            json!({"experimentalApi": true}),
+            512 * 1024,
+        )
+        .await
+    }
+
+    pub(crate) async fn connect_stream(home: &Path) -> Result<Self> {
+        Self::connect_with(
+            home,
+            "agent_space_codex_stream",
+            json!({"experimentalApi": true, "requiredHumanApproval": true}),
+            16 * 1024 * 1024,
+        )
+        .await
+    }
+
+    async fn connect_with(
+        home: &Path,
+        client_name: &str,
+        capabilities: Value,
+        max_message_size: usize,
+    ) -> Result<Self> {
         let uid = rustix::process::geteuid().as_raw();
         let socket = resolve_socket_path(home)?;
         let stream = UnixStream::connect(&socket).await?;
@@ -88,8 +113,8 @@ impl AppServer {
             "Codex App Server 用户不匹配"
         );
         let config = WebSocketConfig::default()
-            .max_message_size(Some(512 * 1024))
-            .max_frame_size(Some(512 * 1024));
+            .max_message_size(Some(max_message_size))
+            .max_frame_size(Some(max_message_size));
         let (socket, _) = client_async_with_config("ws://localhost/", stream, Some(config)).await?;
         let mut server = Self {
             socket,
@@ -99,8 +124,8 @@ impl AppServer {
             .request(
                 "initialize",
                 json!({
-                    "clientInfo":{"name":"agent_space_goal","version":"1.0.0"},
-                    "capabilities":{"experimentalApi":true},
+                    "clientInfo":{"name":client_name,"version":"1.0.0"},
+                    "capabilities":capabilities,
                 }),
             )
             .await?;
@@ -117,19 +142,39 @@ impl AppServer {
     }
 
     pub(crate) async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        let id = self.send_request(method, params).await?;
+        while let Some(reply) = self.next_message().await? {
+            if reply["id"] == id && reply.get("method").is_none() {
+                return Ok(reply);
+            }
+        }
+        anyhow::bail!("Codex App Server 已断开")
+    }
+
+    pub(crate) async fn send_request(&mut self, method: &str, params: Value) -> Result<u64> {
         self.request_id += 1;
         let id = self.request_id;
         self.send(json!({"id":id,"method":method,"params":params}))
             .await?;
+        Ok(id)
+    }
+
+    pub(crate) async fn send_response(&mut self, id: &Value, result: Value) -> Result<()> {
+        self.send(json!({"id": id, "result": result})).await
+    }
+
+    pub(crate) async fn next_message(&mut self) -> Result<Option<Value>> {
         while let Some(frame) = self.socket.next().await {
-            if let Message::Text(text) = frame? {
-                let reply: Value = serde_json::from_str(&text)?;
-                if reply["id"] == id && reply.get("method").is_none() {
-                    return Ok(reply);
+            match frame? {
+                Message::Text(text) => {
+                    let value: Value = serde_json::from_str(&text)?;
+                    return Ok(Some(value));
                 }
+                Message::Close(_) => return Ok(None),
+                _ => continue,
             }
         }
-        anyhow::bail!("Codex App Server 已断开")
+        Ok(None)
     }
 
     async fn send(&mut self, packet: Value) -> Result<()> {
@@ -150,7 +195,23 @@ impl AppServer {
         anyhow::bail!("此平台未提供共享 Codex App Server Socket")
     }
 
+    pub(crate) async fn connect_stream(_home: &Path) -> Result<Self> {
+        anyhow::bail!("此平台未提供共享 Codex App Server Socket")
+    }
+
     pub(crate) async fn request(&mut self, _method: &str, _params: Value) -> Result<Value> {
+        anyhow::bail!("此平台未提供共享 Codex App Server Socket")
+    }
+
+    pub(crate) async fn send_request(&mut self, _method: &str, _params: Value) -> Result<u64> {
+        anyhow::bail!("此平台未提供共享 Codex App Server Socket")
+    }
+
+    pub(crate) async fn send_response(&mut self, _id: &Value, _result: Value) -> Result<()> {
+        anyhow::bail!("此平台未提供共享 Codex App Server Socket")
+    }
+
+    pub(crate) async fn next_message(&mut self) -> Result<Option<Value>> {
         anyhow::bail!("此平台未提供共享 Codex App Server Socket")
     }
 }

@@ -1,18 +1,20 @@
-use super::native_input;
+#[cfg(test)]
 use super::super::{Outcome, View};
+#[cfg(test)]
+use super::native_input;
+#[cfg(test)]
 use crate::{
     codex_goal::{AppServer, thread_loaded},
     files::Attachment,
-    settings,
 };
+use crate::settings;
 use serde_json::{Value, json};
+#[cfg(test)]
 use std::{path::Path, time::Duration};
+#[cfg(test)]
 use tokio::time::timeout;
+#[cfg(test)]
 use uuid::Uuid;
-
-pub(super) fn available(home: &Path) -> bool {
-    AppServer::available(home)
-}
 
 #[cfg(test)]
 #[derive(Clone, Eq, PartialEq)]
@@ -70,7 +72,7 @@ pub(super) fn permission_from_resume(result: &Value) -> Value {
     settings::permission(&synthetic)
 }
 
-fn permission_wire(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
+pub(super) fn permission_wire(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
     match id {
         ":read-only" => Some(("read-only", "readOnly", "on-request")),
         ":workspace" => Some(("workspace-write", "workspaceWrite", "on-request")),
@@ -132,6 +134,7 @@ pub(super) async fn probe(home: &Path, id: Uuid) -> Option<SessionInfo> {
     result.ok().and_then(Result::ok)
 }
 
+#[cfg(test)]
 pub(super) async fn set_permission(
     home: &Path,
     id: Uuid,
@@ -187,6 +190,7 @@ pub(super) async fn set_permission(
     }
 }
 
+#[cfg(test)]
 pub(super) async fn send_turn(
     home: &Path,
     id: Uuid,
@@ -294,6 +298,7 @@ pub(super) async fn steer_turn(
     }
 }
 
+#[cfg(test)]
 pub(super) async fn interrupt_turn(home: &Path, id: Uuid, expected: &str) -> Outcome {
     let mut sent = false;
     let result = timeout(Duration::from_secs(10), async {
@@ -519,6 +524,7 @@ mod tests {
             epoch: Uuid::new_v4(),
             app_tools: true,
             app_server: true,
+            app_server_live: false,
             turns: Vec::new(),
             native_goal: None,
             expanded: Default::default(),

@@ -138,6 +138,8 @@ pub struct View {
     pub(crate) app_tools: bool,
     #[serde(default)]
     pub(crate) app_server: bool,
+    #[serde(default)]
+    pub(crate) app_server_live: bool,
     #[cfg(feature = "official-plugins")]
     #[serde(skip)]
     pub(crate) native_goal: Option<Value>,
