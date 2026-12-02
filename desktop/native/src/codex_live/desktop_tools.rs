@@ -248,8 +248,8 @@ async fn read_status(
     let mut args = json!({"threadId":id,"hostId":"local","includeTurns":include_turn});
     if include_turn {
         args["turnLimit"] = json!(1);
-        args["includeOutputs"] = json!(true);
-        args["maxOutputCharsPerItem"] = json!(4000);
+        args["includeOutputs"] = json!(false);
+        args["maxOutputCharsPerItem"] = json!(0);
     }
     let value = app_tools::call(stream, anchor, Uuid::new_v4(), Tool::ReadThread, args).await?;
     let thread = &value["thread"];
