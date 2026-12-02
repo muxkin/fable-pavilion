@@ -65,7 +65,7 @@ export async function verifyAntigravityPermissions({ rpc, scoped, fixture }: Per
   assert.equal((await read()).state.permission, review);
   assert.deepEqual(fixture.calls.permissionUpdates, [
     { threadId, preset: 'AGENT_PERMISSION_PRESET_TURBO' },
-    { threadId, preset: 'AGENT_PERMISSION_PRESET_REQUEST_REVIEW' },
+    { threadId, preset: 'AGENT_PERMISSION_PRESET_UNSPECIFIED' },
   ]);
   const result = await rpc<{ thread: { title: string } }>(scoped(`/threads/${threadId}`));
   assert.equal(result.thread.title, initialTitle);

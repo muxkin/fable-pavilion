@@ -285,6 +285,26 @@ export async function createAntigravityFixture(options: AntigravityFixtureOption
         response.end(frame.subarray(3));
         return;
       }
+      if (method === 'JetboxSubscribeToState') {
+        assert.equal(request.headers['content-type'], 'application/connect+json');
+        assert.equal(bytes[0], 0);
+        assert.equal(bytes.readUInt32BE(1), bytes.length - 5);
+        const payload = Buffer.from(
+          JSON.stringify({
+            userConfig: {
+              userSettings: {
+                permissionPreset: 'AGENT_PERMISSION_PRESET_AUTO',
+                autoExecutionPolicy: 'CASCADE_COMMANDS_AUTO_EXECUTION_AUTO',
+              },
+            },
+          }),
+        );
+        const header = Buffer.alloc(5);
+        header.writeUInt32BE(payload.length, 1);
+        response.setHeader('Content-Type', 'application/connect+json');
+        response.end(Buffer.concat([header, payload]));
+        return;
+      }
       const body = JSON.parse(bytes.toString() || '{}');
       if (method === 'GetCascadeTrajectory' && body.cascadeId === unavailableHistory) {
         response.writeHead(503, { 'Content-Type': 'application/json' });
