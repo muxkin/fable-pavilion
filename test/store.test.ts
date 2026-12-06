@@ -36,6 +36,48 @@ it('rejects expired pairing codes', () => {
   vi.advanceTimersByTime(300001);
   expect(s.pair(p.code, 'phone')).toBeNull();
 });
+it('keeps confirmed peers routable until revoked while bearer tokens still expire', () => {
+  vi.useFakeTimers();
+  const s = setup();
+  const peer = s.pair(s.mintPairing().code, 'phone', 'phone-peer')!;
+  const bearer = s.pair(s.mintPairing().code, 'legacy')!;
+  vi.advanceTimersByTime(365 * 86_400_000);
+  expect(s.peer('phone-peer')?.id).toBe(peer.deviceId);
+  expect(s.relayRoutes()).toEqual([
+    { peerId: 'phone-peer', ticket: peer.routeTicket, expires: Number.MAX_SAFE_INTEGER },
+  ]);
+  expect(s.authenticate(peer.token)).toBeNull();
+  expect(s.authenticate(bearer.token)).toBeNull();
+  s.revoke(peer.deviceId);
+  expect(s.peer('phone-peer')).toBeNull();
+  expect(s.relayRoutes()).toHaveLength(0);
+});
+it('upgrades only existing unexpired, unrevoked Noise peers when reopening the store', () => {
+  vi.useFakeTimers();
+  const c = fixtureConfig();
+  let s = new Store(c.stateDir, temporaryRuntime);
+  callbacks.push(() => {
+    s.close();
+    rmSync(c.desktopRoot, { recursive: true, force: true });
+  });
+  const active = s.pair(s.mintPairing().code, 'active', 'active-peer')!;
+  const expired = s.pair(s.mintPairing().code, 'expired', 'expired-peer')!;
+  const revoked = s.pair(s.mintPairing().code, 'revoked', 'revoked-peer')!;
+  const bearer = s.pair(s.mintPairing().code, 'legacy')!;
+  s.revoke(revoked.deviceId);
+  s.close();
+  const legacy = new DatabaseSync(join(c.stateDir, 'state.sqlite'));
+  legacy.prepare('UPDATE devices SET expires=?').run(Date.now() + 1000);
+  legacy.prepare('UPDATE devices SET expires=? WHERE id=?').run(Date.now(), expired.deviceId);
+  legacy.close();
+  s = new Store(c.stateDir, temporaryRuntime);
+  vi.advanceTimersByTime(1001);
+  expect(s.peer('active-peer')).toMatchObject({ id: active.deviceId, ticket: active.routeTicket });
+  expect(s.peer('expired-peer')).toBeNull();
+  expect(s.peer('revoked-peer')).toBeNull();
+  expect(s.authenticate(bearer.token)).toBeNull();
+  expect(s.relayRoutes().map((route) => route.peerId)).toEqual(['active-peer']);
+});
 it('deduplicates matching requests and rejects mismatched reuse', () => {
   const s = setup();
   expect(s.beginOperation('a', 'd', THREAD, 'send', 'hello').fresh).toBe(true);

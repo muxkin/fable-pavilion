@@ -15,6 +15,12 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(test)]
+mod pairing_tests;
+
+// Protocol v2 requires a positive timestamp. This is Number.MAX_SAFE_INTEGER on the relay.
+const PERMANENT_DEVICE_EXPIRY: i64 = 9_007_199_254_740_991;
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct IdentityFile {
@@ -148,6 +154,11 @@ impl Store {
         crate::storage::initialize_receipts(&mut db)?;
         migrate_operations(&mut db)?;
         db.execute(
+            "UPDATE devices SET expires=?1 WHERE revoked=0 AND expires>?2 AND expires<?1
+               AND id IN (SELECT device_id FROM device_keys)",
+            params![PERMANENT_DEVICE_EXPIRY, now()],
+        )?;
+        db.execute(
             "CREATE INDEX IF NOT EXISTS operations_by_conversation ON operations(backend_id,thread_id,device_id,created)",
             [],
         )?;
@@ -224,6 +235,15 @@ impl Store {
         )?)
     }
 
+    pub(crate) fn revoke_relay_devices(&mut self) -> Result<()> {
+        self.relay_revoked = true;
+        self.db.execute(
+            "UPDATE devices SET revoked=1 WHERE revoked=0 AND id IN (SELECT device_id FROM device_keys)",
+            [],
+        )?;
+        Ok(())
+    }
+
     pub fn device(&self, peer: PeerId) -> Result<Option<Device>> {
         Ok(self.db.query_row(
             "SELECT d.id,d.name,k.route_ticket FROM device_keys k JOIN devices d ON d.id=k.device_id
@@ -250,7 +270,7 @@ impl Store {
         let route_ticket = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
         tx.execute(
             "INSERT INTO devices (id,name,token_hash,created,expires) VALUES (?1,?2,?3,?4,?5)",
-            params![device_id, name, hash(&token), time, time + 30 * 86_400_000],
+            params![device_id, name, hash(&token), time, PERMANENT_DEVICE_EXPIRY],
         )?;
         let peer = peer.to_string();
         tx.execute("UPDATE devices SET revoked=1 WHERE id IN (SELECT device_id FROM device_keys WHERE peer_id=?1)", [&peer])?;

@@ -26,12 +26,18 @@ use tokio::{
 use tokio_tungstenite::{
     connect_async_with_config,
     tungstenite::{
-        Message, client::IntoClientRequest, http::HeaderValue, protocol::WebSocketConfig,
+        Message,
+        client::IntoClientRequest,
+        http::HeaderValue,
+        protocol::{CloseFrame, WebSocketConfig, frame::coding::CloseCode},
     },
 };
 use tokio_util::compat::TokioAsyncReadCompatExt;
 use url::Url;
 use uuid::Uuid;
+
+#[cfg(test)]
+mod revocation_tests;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Lane {
@@ -225,17 +231,7 @@ async fn run_connection(
     pairing: &mut Option<Pairing>,
     gate: &UpdateGate,
 ) -> Result<()> {
-    let revoked = |frame: &Option<tokio_tungstenite::tungstenite::protocol::CloseFrame>| {
-        if lane == Lane::Control
-            && frame.as_ref().is_some_and(|frame| {
-                frame.code
-                    == tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy
-                    && frame.reason == "Desktop authorization revoked"
-            })
-        {
-            db.lock().expect("database mutex poisoned").relay_revoked = true;
-        }
-    };
+    let origin = config.origin.origin().ascii_serialization();
     let mut url = config.origin.join("/connect")?;
     url.set_scheme(if url.scheme() == "https" { "wss" } else { "ws" })
         .map_err(|_| anyhow::anyhow!("无法构造中继地址"))?;
@@ -271,7 +267,7 @@ async fn run_connection(
         let value = match socket.next().await {
             Some(Ok(Message::Text(value))) => value,
             Some(Ok(Message::Close(frame))) => {
-                revoked(&frame);
+                handle_relay_close(db, lane, &origin, false, frame.as_ref())?;
                 bail!("中继拒绝注册")
             }
             _ => bail!("中继拒绝注册"),
@@ -286,18 +282,21 @@ async fn run_connection(
         Ok::<_, anyhow::Error>(socket)
     })
     .await??;
-    let mut routes = read_routes(db)?;
     if lane == Lane::Control {
         let directory = {
             let mut store = db.lock().expect("database mutex poisoned");
+            // A failed database write must be retried before the old routes could be advertised.
+            if store.relay_revoked {
+                store.revoke_relay_devices()?;
+            }
             store.relay_revoked = false;
             store.directory.clone()
         };
         // The same enrolled device can reconnect without persisting the enrollment secret.
-        let _ = crate::state::remember_origin(
-            &directory,
-            &config.origin.origin().ascii_serialization(),
-        );
+        let _ = crate::state::remember_origin(&directory, &origin);
+    }
+    let mut routes = read_routes(db)?;
+    if lane == Lane::Control {
         send(
             &mut socket,
             text(json!({"type": "routes", "routes": routes})),
@@ -386,7 +385,7 @@ async fn run_connection(
                         }
                     }
                     Message::Close(frame) => {
-                        revoked(&frame);
+                        handle_relay_close(db, lane, &origin, true, frame.as_ref())?;
                         bail!("中继已关闭");
                     }
                     Message::Ping(_) => timeout(Duration::from_secs(5), socket.flush()).await??,
@@ -402,6 +401,26 @@ type Socket =
 
 fn read_routes(db: &Database) -> Result<Vec<Route>> {
     db.lock().expect("database mutex poisoned").routes()
+}
+
+fn handle_relay_close(
+    db: &Database,
+    lane: Lane,
+    origin: &str,
+    registered: bool,
+    frame: Option<&CloseFrame>,
+) -> Result<()> {
+    if lane == Lane::Control
+        && frame.is_some_and(|frame| {
+            frame.code == CloseCode::Policy && frame.reason == "Desktop authorization revoked"
+        })
+    {
+        let mut store = db.lock().expect("database mutex poisoned");
+        if registered || crate::state::saved_origin(&store.directory)?.as_deref() == Some(origin) {
+            store.revoke_relay_devices()?;
+        }
+    }
+    Ok(())
 }
 
 fn text(value: Value) -> Message {
@@ -579,6 +598,7 @@ pub(crate) fn direct_serve(
 
 fn authenticate(db: &Database, peer: PeerId, route: &Route, auth: Auth) -> Result<(Uuid, Device)> {
     let mut store = db.lock().expect("database mutex poisoned");
+    ensure!(!store.relay_revoked, "电脑的服务授权已撤销");
     let session = match auth {
         Auth::Pair {
             protocol: 2,

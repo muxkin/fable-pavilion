@@ -6,6 +6,9 @@ import type { Operation, OperationState } from '../shared/types.js';
 import { platformRuntime, type PlatformRuntime } from './platform.js';
 
 const hash = (x: string) => createHash('sha256').update(x).digest('hex');
+// Protocol 2 requires a positive, JSON-safe integer for every route's expiry.
+const permanentPairingExpiry = Number.MAX_SAFE_INTEGER;
+const legacyTokenLifetime = 30 * 86_400_000;
 export class ConflictError extends Error {}
 export class Store {
   private db: DatabaseSync;
@@ -47,6 +50,11 @@ export class Store {
         DROP TABLE operations_legacy;
         CREATE INDEX operations_by_conversation ON operations(backend_id,thread_id,device_id,created);
       `);
+      this.db
+        .prepare(`UPDATE devices SET expires=?
+          WHERE revoked=0 AND expires>? AND expires<?
+            AND id IN (SELECT device_id FROM device_keys)`)
+        .run(permanentPairingExpiry, Date.now(), permanentPairingExpiry);
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -113,9 +121,10 @@ export class Store {
         this.db.exec('ROLLBACK');
         return null;
       }
+      const created = Date.now();
       this.db
         .prepare('INSERT INTO devices (id,name,token_hash,created,expires) VALUES (?,?,?,?,?)')
-        .run(deviceId, name, hash(token), Date.now(), Date.now() + 30 * 86400000);
+        .run(deviceId, name, hash(token), created, peerId ? permanentPairingExpiry : created + legacyTokenLifetime);
       if (peerId) {
         this.db
           .prepare(
@@ -135,10 +144,12 @@ export class Store {
   }
   authenticate(token: string | undefined): { id: string; name: string } | null {
     if (!token || token.length > 256) return null;
+    const now = Date.now();
     return (
       (this.db
-        .prepare('SELECT id,name FROM devices WHERE token_hash=? AND revoked=0 AND expires>?')
-        .get(hash(token), Date.now()) as any) ?? null
+        .prepare(`SELECT id,name FROM devices WHERE token_hash=? AND revoked=0 AND expires>?
+          AND (expires<>? OR created>?)`)
+        .get(hash(token), now, permanentPairingExpiry, now - legacyTokenLifetime) as any) ?? null
     );
   }
   devices(): any[] {
