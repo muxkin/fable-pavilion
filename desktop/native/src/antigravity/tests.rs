@@ -753,14 +753,13 @@ fn workspace_file_references_and_cited_downloads_allow_cited_siblings_and_block_
         "# Report\n\n```carousel\n![doc slide](./figs/doc_carousel.png)\n```\n",
     )
     .unwrap();
+    let carousel_a_uri = url::Url::from_file_path(&carousel_a).unwrap();
+    let carousel_b_path = carousel_b.to_string_lossy().replace('\\', "/");
     let carousel_steps = vec![
         json!({
             "plannerResponse": {
                 "response": format!(
-                    "```carousel\n![A]({})\n<!-- slide -->\n![B]({})\n```\n[report]({})",
-                    carousel_a.display(),
-                    carousel_b.display(),
-                    report.display(),
+                    "```carousel\n![A]({carousel_a_uri})\n<!-- slide -->\n![B]({carousel_b_path})\n```\n[report]({report_uri})",
                 )
             }
         }),
