@@ -316,6 +316,31 @@ impl Backend {
         self.inner.is_some()
     }
 
+    pub(crate) async fn connected(&self) -> bool {
+        let Some(remote) = &self.inner else {
+            return false;
+        };
+        let Ok(value) = remote
+            .host
+            .call(
+                "codex/refresh",
+                json!({"checkConnection":true}),
+                Duration::from_secs(8),
+            )
+            .await
+        else {
+            return false;
+        };
+        if let Some(connected) = value["connected"].as_bool() {
+            return connected;
+        }
+        // Older installed Codex plugins return their regular availability snapshot.
+        serde_json::from_value::<Availability>(value["availability"].clone())
+            .ok()
+            .and_then(|available| info(available, None))
+            .is_some_and(|info| info["connected"] == true)
+    }
+
     pub(crate) async fn refresh(&self) {
         match &self.inner {
             Some(remote) => {
@@ -856,6 +881,7 @@ pub(crate) fn status(available: Availability, transport: Option<LiveTransport>) 
         "writesEnabled":connected,"reason":reason,
         "capabilities":{
             "send":online,"steer":steer,"interrupt":interrupt,"modelSettings":model_settings,
+            "modelSettingControls":{"planMode":interactive,"serviceTier":interactive},
             "questions":online,"approvals":interactive,"permissionRequests":interactive,
             "openThread":open,"elicitationForms":interactive,
             "newThread":available.create,"queue":full_control,
@@ -1012,6 +1038,17 @@ mod connection_tests {
                 .max(),
             Some(LiveTransport::Follower)
         );
+        for (transport, supported) in [
+            (app_tools, false),
+            (app_server, false),
+            (live_stream, true),
+            (LiveTransport::Follower, true),
+        ] {
+            let controls = &status(available, Some(transport))["capabilities"]["modelSettingControls"];
+            assert_eq!(controls["planMode"], supported);
+            assert_eq!(controls["serviceTier"], supported);
+        }
+        assert_eq!(status(available, Some(live_stream))["capabilities"]["queue"], false);
         let older_plugin = Some(LiveTransport::AppTools {
             supports_steer: false,
             file_references: false,

@@ -27,7 +27,14 @@ import type {
 } from '../shared/types';
 import { applyViewDelta } from '../shared/delta';
 import { forgetPendingOperation, mergeOperation, readPending, rememberOperation } from './operation-state';
-import { ModelSettings, modelLabel, settingsUpdate, type ModelUpdate } from './ModelSettings';
+import {
+  ModelSettings,
+  modelLabel,
+  modelSettingControls,
+  settingsUpdate,
+  writableModelSettings,
+  type ModelUpdate,
+} from './ModelSettings';
 import { RequestCards, type RequestResponse } from './RequestCards';
 import { NewConversation, type NewConversationInput } from './NewConversation';
 import { FolderPickerDialog } from './FolderPickerDialog';
@@ -303,7 +310,6 @@ export default tsxComponent(function AgentWorkspace(_props: {
   const watchBusy = watchRender();
   const watchUpdateBlocked = watchRender();
   const watchUncertainSync = watchRender();
-  const watchRespondResolved = watchRender();
   return ({ route, navigate, onBusy, onUpdateBlocked, active = true }) => {
     const backendId = route.backend ?? DEFAULT_BACKEND;
     const backend = backendState.value;
@@ -442,6 +448,9 @@ export default tsxComponent(function AgentWorkspace(_props: {
     selectedId.current = selected?.id ?? null;
     const receivedView = receivedViewState.value;
     const view = receivedView?.id === selected?.id ? receivedView : null;
+    const settingControls = modelSettingControls(status?.capabilities, view);
+    const applyModelSettings = (update: ModelUpdate) =>
+      act('settings', writableModelSettings(update, settingControls));
     const currentModel =
       view?.modelName ?? (/^MODEL_PLACEHOLDER_/.test(view?.model ?? '') ? 'Antigravity 模型' : view?.model);
     const stream = connection.value;
@@ -608,16 +617,6 @@ export default tsxComponent(function AgentWorkspace(_props: {
     async function reconcileOperation(operation: Operation) {
       try {
         const result = await api<Operation>(`/operations/${operation.id}`);
-        if (
-          result.state === 'uncertain' &&
-          result.kind === 'respond' &&
-          viewRef.current?.id === result.threadId &&
-          viewRef.current.synchronized &&
-          !(viewRef.current.requests?.length)
-        ) {
-          receiveOperation({ ...result, state: 'completed', error: null, updatedAt: Date.now() });
-          return;
-        }
         receiveOperation(result);
       } catch (e) {
         if (
@@ -1309,15 +1308,7 @@ export default tsxComponent(function AgentWorkspace(_props: {
       for (const op of uncertainOps) {
         void reconcileOperation(op).catch(() => {});
       }
-    }, [stream, status?.connected, view?.synchronized, selected?.id, backendId]);
-    watchRespondResolved(() => {
-      if (!view?.synchronized || (view.requests?.length ?? 0) > 0) return;
-      for (const op of currentOperations) {
-        if (op.kind === 'respond' && op.state === 'uncertain') {
-          receiveOperation({ ...op, state: 'completed', error: null, updatedAt: Date.now() });
-        }
-      }
-    }, [view?.synchronized, view?.requests?.length, selected?.id]);
+    }, [stream, status?.connected, view?.synchronized, view?.requests?.length, selected?.id, backendId]);
     function boundedAntigravityQuestion(current: ThreadView | null) {
       const currentBackend = backendState.value;
       if (
@@ -2205,8 +2196,7 @@ export default tsxComponent(function AgentWorkspace(_props: {
                             modeDisabled={
                               textOnlySend ||
                               (presentation?.plan === 'settings' &&
-                                (!canChangeModel ||
-                                  status?.capabilities.queue !== true ||
+                                (!settingControls.planMode ||
                                   (!view.canSend && !view.canInterrupt) ||
                                   !view.model ||
                                   !view.reasoningEffort))
@@ -2216,7 +2206,7 @@ export default tsxComponent(function AgentWorkspace(_props: {
                             onMode={(mode) =>
                               void (controlPlan
                                 ? act('control', { control: { action: 'plan', enabled: mode === 'plan' } })
-                                : act('settings', settingsUpdate(view, mode)))
+                                : applyModelSettings(settingsUpdate(view, mode)))
                             }
                             onSkills={() => setSkillsOpen(true)}
                             onPlugins={() => setPluginsOpen(true)}
@@ -2237,13 +2227,13 @@ export default tsxComponent(function AgentWorkspace(_props: {
                                 pending ||
                                 !stream ||
                                 textOnlySend ||
-                                (!controlPlan && (!canChangeModel || status?.capabilities.queue !== true)) ||
+                                (!controlPlan && !settingControls.planMode) ||
                                 (!view.canSend && !view.canInterrupt)
                               }
                               onClick={() =>
                                 void (controlPlan
                                   ? act('control', { control: { action: 'plan', enabled: false } })
-                                  : act('settings', settingsUpdate(view, 'default')))
+                                  : applyModelSettings(settingsUpdate(view, 'default')))
                               }
                             >
                               计划
@@ -2322,8 +2312,8 @@ export default tsxComponent(function AgentWorkspace(_props: {
                         key={backendId + ':' + view.id}
                         view={view}
                         disabled={busy || pending || !stream || textOnlySend || (!view.canSend && !view.canInterrupt)}
-                        supportsServiceTier={status?.capabilities.queue === true}
-                        onSave={(settings) => act('settings', settings)}
+                        supportsServiceTier={settingControls.serviceTier}
+                        onSave={applyModelSettings}
                         onDirtyChange={setSettingsDirty}
                         response={operations.find((o) => o.kind === 'settings')}
                         onApplied={() => setConfigOpen(false)}

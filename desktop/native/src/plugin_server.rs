@@ -474,6 +474,13 @@ impl CodexServer {
                             .ok()
                             .map(Arc::new);
                 }
+                if params["checkConnection"] == true {
+                    let connected = match &self.local {
+                        Some(local) => local.connected().await,
+                        None => false,
+                    };
+                    return Ok(json!({"connected":connected}));
+                }
                 let available = match &self.local {
                     Some(local) => local.refresh().await,
                     None => Default::default(),
@@ -968,6 +975,49 @@ mod tests {
         let status = server.dispatch("codex/refresh", &Value::Null).await?;
         assert_eq!(status["availability"]["history"], true);
         assert_eq!(status["availability"]["desktop"], false);
+        let check = server.dispatch("codex/refresh", &json!({"checkConnection":true})).await?;
+        assert_eq!(check["connected"], false);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn codex_connection_check_observes_desktop_start_and_stop_without_a_thread() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::UnixListener;
+
+        let root = tempfile::tempdir_in("/tmp")?;
+        let home = root.path().join("home");
+        private_directory(&home)?;
+        rusqlite::Connection::open(home.join("state_5.sqlite"))?.execute_batch(
+            "CREATE TABLE threads (id TEXT, title TEXT, cwd TEXT, archived INTEGER,
+                                   rollout_path TEXT, updated_at_ms INTEGER);",
+        )?;
+        let socket = home.join("desktop-tools.sock");
+        let mut server = CodexServer::new(&json!({
+            "sdk":1, "stateDirectory":root.path().join("adapter"), "id":"test-codex",
+            "config":{"home":home,"app_tools":socket,"executable":std::env::current_exe()?,"explicit":true}
+        }))?;
+        let request = json!({"checkConnection":true});
+        assert_eq!(server.dispatch("codex/refresh", &request).await?["connected"], false);
+
+        let listener = UnixListener::bind(&socket)?;
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+        let desktop = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            let message = crate::codex_live::read_frame(&mut stream).await?;
+            assert_eq!(message["method"], "tools/list");
+            let reply = serde_json::to_vec(&json!({"id":message["id"],"result":{
+                "tools":[{"namespace":"codex_app","name":"read_thread"}]
+            }}))?;
+            stream.write_u32_le(reply.len() as u32).await?;
+            stream.write_all(&reply).await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        assert_eq!(server.dispatch("codex/refresh", &request).await?["connected"], true);
+        desktop.await??;
+        assert_eq!(server.dispatch("codex/refresh", &request).await?["connected"], false);
         Ok(())
     }
 

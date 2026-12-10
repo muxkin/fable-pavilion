@@ -149,6 +149,16 @@ impl PluginManager {
             .unwrap_or_else(|_| (Vec::new(), HashMap::new()));
 
         let configured = read_editable_instances(&self.inner.directory)?;
+        let online_codex: HashSet<_> = futures::future::join_all(
+            self.inner
+                .codex
+                .all()
+                .map(|(id, backend)| async move { backend.connected().await.then_some(id) }),
+        )
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
         let mut instances = Vec::new();
         let mut seen_ids = HashSet::new();
 
@@ -164,7 +174,7 @@ impl PluginManager {
             "plugin": codex_backend::PACKAGE,
             "version": codex_local_cfg.and_then(|c| c.version.clone()),
             "enabled": codex_local_cfg.map(|c| c.enabled).unwrap_or(true),
-            "connected": self.inner.codex.get(codex_backend::ID).is_some(),
+            "connected": codex_local_cfg.is_none_or(|item| item.enabled) && online_codex.contains(codex_backend::ID),
             "builtin": true,
             "editable": false,
             "currentPackage": (!codex_current.is_empty()).then_some(codex_current),
@@ -179,7 +189,7 @@ impl PluginManager {
                 continue;
             }
             let connected = if item.plugin == codex_backend::PACKAGE {
-                self.inner.codex.get(&item.id).is_some()
+                item.enabled && online_codex.contains(item.id.as_str())
             } else if let Some(adapter) = self.inner.registry.get(&item.id) {
                 adapter.info().await["connected"] == true
             } else {
@@ -571,6 +581,8 @@ mod tests {
         );
 
         let snap = manager.snapshot().await.unwrap();
+        assert_eq!(snap["instances"][0]["id"], codex_backend::ID);
+        assert_eq!(snap["instances"][0]["connected"], false);
         assert_eq!(snap["builtins"][0]["id"], "terminal");
         assert_eq!(snap["builtins"][0]["defaultEnabled"], false);
         assert_eq!(snap["builtins"][0]["enabled"], false);

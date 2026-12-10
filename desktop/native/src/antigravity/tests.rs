@@ -739,6 +739,69 @@ fn workspace_file_references_and_cited_downloads_allow_cited_siblings_and_block_
     )
     .unwrap();
     assert_eq!(nested.name, "loss.png");
+
+    // Images cited inside a carousel block in plannerResponse or an artifact Markdown file are authorized.
+    let carousel_a = brain.join("plan_a.png");
+    let carousel_b = brain.join("plan_b.png");
+    let doc_carousel = figs.join("doc_carousel.png");
+    let tiny_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde";
+    std::fs::write(&carousel_a, tiny_png).unwrap();
+    std::fs::write(&carousel_b, tiny_png).unwrap();
+    std::fs::write(&doc_carousel, tiny_png).unwrap();
+    std::fs::write(
+        &report,
+        "# Report\n\n```carousel\n![doc slide](./figs/doc_carousel.png)\n```\n",
+    )
+    .unwrap();
+    let carousel_steps = vec![
+        json!({
+            "plannerResponse": {
+                "response": format!(
+                    "```carousel\n![A]({})\n<!-- slide -->\n![B]({})\n```\n[report]({})",
+                    carousel_a.display(),
+                    carousel_b.display(),
+                    report.display(),
+                )
+            }
+        }),
+    ];
+    assert_eq!(
+        media::download_cited(
+            &home,
+            "thread-1",
+            std::slice::from_ref(&workspace),
+            &carousel_steps,
+            &carousel_a.to_string_lossy(),
+        )
+        .unwrap()
+        .name,
+        "plan_a.png"
+    );
+    assert_eq!(
+        media::download_cited(
+            &home,
+            "thread-1",
+            std::slice::from_ref(&workspace),
+            &carousel_steps,
+            &carousel_b.to_string_lossy(),
+        )
+        .unwrap()
+        .name,
+        "plan_b.png"
+    );
+    assert_eq!(
+        media::download_cited_with_document(
+            &home,
+            "thread-1",
+            std::slice::from_ref(&workspace),
+            &carousel_steps,
+            &doc_carousel.to_string_lossy(),
+            Some(&report.to_string_lossy()),
+        )
+        .unwrap()
+        .name,
+        "doc_carousel.png"
+    );
 }
 
 #[test]

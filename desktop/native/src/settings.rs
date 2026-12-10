@@ -193,3 +193,55 @@ pub fn model_request(view: &View, input: &Value) -> Result<Value> {
     }
     Ok(native)
 }
+
+#[cfg(feature = "official-plugins")]
+pub fn resume_confirms_model(input: &Value, current: &Value, result: &Value) -> bool {
+    [
+        ("model", "model"),
+        ("effort", "reasoningEffort"),
+        ("serviceTier", "serviceTier"),
+    ]
+    .into_iter()
+    .all(|(requested, field)| {
+        let Some(value) = input.get(requested) else {
+            return true;
+        };
+        let expected = if requested == "serviceTier" && value == "default" {
+            &Value::Null
+        } else {
+            value
+        };
+        // Older servers may omit unchanged settings. A changed setting needs a native echo.
+        result
+            .get(field)
+            .or_else(|| result["thread"].get(field))
+            .unwrap_or(&current[field])
+            == expected
+    })
+}
+
+#[cfg(all(test, feature = "official-plugins"))]
+mod model_resume_tests {
+    use super::*;
+
+    #[test]
+    fn changed_effort_and_tier_require_a_native_echo() {
+        let current = json!({"model":"fixture","reasoningEffort":"low","serviceTier":"fast"});
+        let requested = json!({"model":"fixture","effort":"high","serviceTier":"default"});
+        assert!(!resume_confirms_model(
+            &requested,
+            &current,
+            &json!({"model":"fixture"})
+        ));
+        assert!(!resume_confirms_model(
+            &requested,
+            &current,
+            &json!({"reasoningEffort":"high"})
+        ));
+        assert!(resume_confirms_model(
+            &requested,
+            &current,
+            &json!({"reasoningEffort":"high","serviceTier":null})
+        ));
+    }
+}

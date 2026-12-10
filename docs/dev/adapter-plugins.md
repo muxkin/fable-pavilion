@@ -119,10 +119,14 @@ agent-space-native --adapter result <REQUEST_ID>
 
 ### Codex 历史会话发送
 
+插件管理页通过官方 Codex 插件的 `codex/refresh` 请求查询默认实例及命名实例的连接状态。传入 `checkConnection: true` 时，插件检查当前可用的桌面 IPC、桌面工具或共享 App Server，返回 `{ connected }`。会话能否发送消息，仍由该会话的实时能力决定。
+
 原有实时跟随通道不可用时，Codex 插件按以下顺序协同工作（无需将 Codex 桌面切换为共享 daemon 模式）：
 - 若同账号 `CODEX_HOME` 下的共享 App Server 控制套接字已加载目标会话，插件建立持久 WebSocket 实时订阅，直接接收增量消息、状态变更与命令/文件/权限/提问/表单交互请求并回传审批结果。
 - 否则在默认桌面模式下，从工作台新建会话或向桌面未占用的会话（`notLoaded`）发送消息时，插件按需拉起同版本内置 `codex app-server --listen stdio://` 子进程，通过 `thread/resume`、`turn/start`、`turn/steer`、`turn/interrupt` 和 `thread/settings/update` 提供实时流式输出与完整双向命令/文件/权限/提问/表单审批；回合结束并空闲片刻后自动退出子进程释放 `thread-writer-locks`，避免与 Codex 桌面争用写锁。
 - 若目标会话正由 Codex 桌面私有进程占用（返回写锁冲突或处于已加载活跃态），插件回退至桌面工具 `read_thread`（叠加当前活跃回合的实时增量条目）和 `send_message_to_thread`，并以自适应轮询与增量 rollout 扫描保持同步；历史会话通过 `canResumeForSend` 声明可供发送，运行中追加沿用 `turn.steer` 并在提交前复核会话标识、目标回合和待处理交互。工作台沿用稳定请求 ID 记录操作结果。
+
+工作台通过状态和会话快照中的 `modelSettingControls.planMode` 与 `modelSettingControls.serviceTier` 判断能否切换计划模式或服务档位。会话快照优先。Codex 实时 App Server 和桌面 follower 可以提供这两项，轮询接口仅支持模型与推理强度。旧版 App Server 仅支持恢复会话时，插件会核对模型设置回执，并关闭该会话的计划模式切换。
 
 ### Codex 长期目标
 

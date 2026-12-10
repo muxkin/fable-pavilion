@@ -211,10 +211,10 @@ fn turn_history(state: &Value) -> &Value {
     }
 }
 
+pub(super) const MAX_ROWS: usize = 96;
+
 pub(super) fn project<'a>(id: Uuid, state: &'a Value, revision: u64, epoch: Uuid) -> View {
     use std::{borrow::Cow, collections::VecDeque};
-
-    const MAX_ROWS: usize = 96;
 
     // Hold metadata and references until a row is known to be visible. An evicted
     // row should never consume the attachment budget or copy its expanded content.
@@ -600,7 +600,7 @@ pub(super) fn project<'a>(id: Uuid, state: &'a Value, revision: u64, epoch: Uuid
             "model": state["latestModel"], "reasoningEffort": state["latestReasoningEffort"],
             "serviceTier": state["latestThreadSettings"]["serviceTier"], "mode": state["latestCollaborationMode"]["mode"].as_str().unwrap_or("default"),
             "pendingRequests": pending.len(), "requests": requests,
-            "controls":controls,
+            "controls":controls,"modelSettingControls":{"planMode":true,"serviceTier":true},
             "canSend": runtime == "idle" && active_turn.is_none() && pending.is_empty(), "canInterrupt": active.is_some(),
             "reason": reason,
         }),

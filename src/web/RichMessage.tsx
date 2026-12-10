@@ -8,8 +8,10 @@ import './math-typography.css';
 import { markdownSource } from '../shared/markdown-source';
 import { browserId } from './browser-id';
 import { Icon } from './Icon';
+import { CarouselBlock } from './CarouselBlock';
 import { WritingBlock } from './WritingBlock';
 import { splitWritingBlocks } from './writing-blocks';
+import { splitCarouselSlides } from '../shared/carousel-slides';
 import { defaultUrlTransform, renderMarkdown, type MarkdownComponents } from './markdown';
 import remarkGfm from 'remark-gfm';
 import DOMPurify from 'dompurify';
@@ -230,6 +232,7 @@ export default tsxComponent(function RichMessage(_props: {
   const setMath = writeRef(mathState);
   const swarmAccess = useSwarmAccess();
   const readComponents = memoizeRender();
+  const readSlideComponents = memoizeRender();
   const readParts = memoizeRender();
   const readRendered = memoizeRender();
   const watchMath = watchRender();
@@ -248,129 +251,6 @@ export default tsxComponent(function RichMessage(_props: {
     watchMath(() => {
       if (!math && /\$|\\[[(]/.test(safeText)) void loadMathPlugins().then((loaded) => setMath(loaded));
     }, [safeText, !!math]);
-    const components = readComponents<MarkdownComponents>(
-      () => ({
-        pre: ({ children }) => <>{children}</>,
-        input: ({ checked }) => (
-          <span class="task-check" role="checkbox" aria-checked={!!checked} aria-disabled="true">
-            {checked && <Icon name="check" size={14} />}
-          </span>
-        ),
-        code: ({ class: className, children }) => {
-          const value = String(children ?? '');
-          const declared = /language-(\S+)/.exec(className ?? '')?.[1] ?? '';
-          const language =
-            declared ||
-            (value.includes('\n') && /^\s*(?:curl\s|#!.*\b(?:bash|sh)\b)/.test(value) ? 'bash' : '');
-          return language || value.includes('\n') ? (
-            <CodeBlock text={value.replace(/\n$/, '')} language={language} streaming={streaming} />
-          ) : (
-            <code>{children}</code>
-          );
-        },
-        img: ({ src, alt }) => {
-          const raw = typeof src === 'string' ? src : '';
-          const resolved = resolveMarkdownAssetPath(raw, documentPath);
-          return (
-            <Media
-              src={resolved}
-              label={alt ?? '图片'}
-              threadId={threadId}
-              mediaType="image"
-              fromDocument={documentPath}
-              siblingFiles={siblingFiles}
-              resolveLocalAsset={resolveLocalAsset}
-            />
-          );
-        },
-        a: ({ href, children, node }) => {
-          // Linked Markdown images still open the preview, without nested interactive controls.
-          if (node?.children.some((child) => child.type === 'element' && child.tagName === 'img'))
-            return <>{children}</>;
-          if (!href) return <span>{children}</span>;
-          if (href.startsWith('sidecar://')) {
-            const swarmHandler = swarmAccess.value;
-            if (href.startsWith('sidecar://swarm/') && swarmHandler) {
-              return (
-                <button
-                  type="button"
-                  class="sidecar-pill sidecar-pill-action"
-                  onClick={() => swarmHandler.openSwarm()}
-                >
-                  <Icon name="grid" size={15} />
-                  <span>查看 Swarm 面板</span>
-                </button>
-              );
-            }
-            return (
-              <span class="sidecar-pill sidecar-pill-readonly" title="仅支持在电脑端 Antigravity 打开">
-                <Icon name="grid" size={14} />
-                <span>{children}</span>
-                <small>桌面端面板</small>
-              </span>
-            );
-          }
-          const resolvedHref = documentPath ? resolveMarkdownAssetPath(href, documentPath) : href;
-          if (/\.(mp4|webm|mov|m4v|mp3|wav|m4a|ogg|flac)(?:[?#]|$)/i.test(resolvedHref))
-            return (
-              <Media
-                src={resolvedHref}
-                label={String(children)}
-                threadId={threadId}
-                fromDocument={documentPath}
-                siblingFiles={siblingFiles}
-                resolveLocalAsset={resolveLocalAsset}
-              />
-            );
-          return localReference(resolvedHref) ? (
-            <LocalLink
-              href={resolvedHref}
-              threadId={threadId}
-              card={!!node?.properties['data-file-citation']}
-              siblingFiles={siblingFiles}
-            >
-              {() => <>{children}</>}
-            </LocalLink>
-          ) : (
-            <a href={href} target="_blank" rel="noreferrer">
-              {children}
-            </a>
-          );
-        },
-        p: ({ children, node }) => {
-          const elements = node?.children.filter((child) => child.type !== 'text' || child.value.trim());
-          const link = elements?.length === 1 ? elements[0] : undefined;
-          if (link?.type === 'element' && link.tagName === 'a') {
-            const rawHref = link.properties.href;
-            const href =
-              typeof rawHref === 'string' && documentPath
-                ? resolveMarkdownAssetPath(rawHref, documentPath)
-                : rawHref;
-            if (typeof href === 'string' && localReference(href) && attachmentInfo(href).media === 'image') {
-              const label = link.children
-                .map((child) => (child.type === 'text' ? child.value : ''))
-                .join('')
-                .trim();
-              return (
-                <div class="markdown-paragraph">
-                  <Media
-                    src={href}
-                    label={label || attachmentInfo(href).name}
-                    threadId={threadId}
-                    mediaType="image"
-                    fromDocument={documentPath}
-                    siblingFiles={siblingFiles}
-                    resolveLocalAsset={resolveLocalAsset}
-                  />
-                </div>
-              );
-            }
-          }
-          return h('div', { class: 'markdown-paragraph' }, Array.isArray(children) ? children : [children]);
-        },
-      }),
-      [threadId, streaming, documentPath, siblingFiles, resolveLocalAsset, swarmAccess.value],
-    );
     const mathLists = math ? getMathPluginLists(math) : null;
     const remarkPlugins = mathLists
       ? preserveLineBreaks
@@ -380,7 +260,138 @@ export default tsxComponent(function RichMessage(_props: {
         ? breakRemarkPlugins
         : baseRemarkPlugins;
     const rehypePlugins = mathLists ? mathLists.rehype : emptyRehypePlugins;
-    function renderText(value: string) {
+    const buildComponents = (allowCarousel: boolean): MarkdownComponents => ({
+      pre: ({ children }) => <>{children}</>,
+      input: ({ checked }) => (
+        <span class="task-check" role="checkbox" aria-checked={!!checked} aria-disabled="true">
+          {checked && <Icon name="check" size={14} />}
+        </span>
+      ),
+      code: ({ class: className, children }) => {
+        const value = String(children ?? '');
+        const declared = /language-(\S+)/.exec(className ?? '')?.[1] ?? '';
+        const body = value.replace(/\n$/, '');
+        if (allowCarousel && declared.toLowerCase() === 'carousel') {
+          const slides = splitCarouselSlides(body);
+          if (slides.length > 0) {
+            return <CarouselBlock slides={slides} renderSlide={renderSlide} />;
+          }
+        }
+        const language =
+          declared ||
+          (value.includes('\n') && /^\s*(?:curl\s|#!.*\b(?:bash|sh)\b)/.test(value) ? 'bash' : '');
+        return language || value.includes('\n') ? (
+          <CodeBlock text={body} language={language} streaming={streaming} />
+        ) : (
+          <code>{children}</code>
+        );
+      },
+      img: ({ src, alt }) => {
+        const raw = typeof src === 'string' ? src : '';
+        const resolved = resolveMarkdownAssetPath(raw, documentPath);
+        return (
+          <Media
+            src={resolved}
+            label={alt ?? '图片'}
+            threadId={threadId}
+            mediaType="image"
+            fromDocument={documentPath}
+            siblingFiles={siblingFiles}
+            resolveLocalAsset={resolveLocalAsset}
+          />
+        );
+      },
+      a: ({ href, children, node }) => {
+        // Linked Markdown images still open the preview, without nested interactive controls.
+        if (node?.children.some((child) => child.type === 'element' && child.tagName === 'img'))
+          return <>{children}</>;
+        if (!href) return <span>{children}</span>;
+        if (href.startsWith('sidecar://')) {
+          const swarmHandler = swarmAccess.value;
+          if (href.startsWith('sidecar://swarm/') && swarmHandler) {
+            return (
+              <button
+                type="button"
+                class="sidecar-pill sidecar-pill-action"
+                onClick={() => swarmHandler.openSwarm()}
+              >
+                <Icon name="grid" size={15} />
+                <span>查看 Swarm 面板</span>
+              </button>
+            );
+          }
+          return (
+            <span class="sidecar-pill sidecar-pill-readonly" title="仅支持在电脑端 Antigravity 打开">
+              <Icon name="grid" size={14} />
+              <span>{children}</span>
+              <small>桌面端面板</small>
+            </span>
+          );
+        }
+        const resolvedHref = documentPath ? resolveMarkdownAssetPath(href, documentPath) : href;
+        if (/\.(mp4|webm|mov|m4v|mp3|wav|m4a|ogg|flac)(?:[?#]|$)/i.test(resolvedHref))
+          return (
+            <Media
+              src={resolvedHref}
+              label={String(children)}
+              threadId={threadId}
+              fromDocument={documentPath}
+              siblingFiles={siblingFiles}
+              resolveLocalAsset={resolveLocalAsset}
+            />
+          );
+        return localReference(resolvedHref) ? (
+          <LocalLink
+            href={resolvedHref}
+            threadId={threadId}
+            card={!!node?.properties['data-file-citation']}
+            siblingFiles={siblingFiles}
+          >
+            {() => <>{children}</>}
+          </LocalLink>
+        ) : (
+          <a href={href} target="_blank" rel="noreferrer">
+            {children}
+          </a>
+        );
+      },
+      p: ({ children, node }) => {
+        const elements = node?.children.filter((child) => child.type !== 'text' || child.value.trim());
+        const link = elements?.length === 1 ? elements[0] : undefined;
+        if (link?.type === 'element' && link.tagName === 'a') {
+          const rawHref = link.properties.href;
+          const href =
+            typeof rawHref === 'string' && documentPath
+              ? resolveMarkdownAssetPath(rawHref, documentPath)
+              : rawHref;
+          if (typeof href === 'string' && localReference(href) && attachmentInfo(href).media === 'image') {
+            const label = link.children
+              .map((child) => (child.type === 'text' ? child.value : ''))
+              .join('')
+              .trim();
+            return (
+              <div class="markdown-paragraph">
+                <Media
+                  src={href}
+                  label={label || attachmentInfo(href).name}
+                  threadId={threadId}
+                  mediaType="image"
+                  fromDocument={documentPath}
+                  siblingFiles={siblingFiles}
+                  resolveLocalAsset={resolveLocalAsset}
+                />
+              </div>
+            );
+          }
+        }
+        return h('div', { class: 'markdown-paragraph' }, Array.isArray(children) ? children : [children]);
+      },
+    });
+    const slideComponents = readSlideComponents<MarkdownComponents>(
+      () => buildComponents(false),
+      [threadId, streaming, documentPath, siblingFiles, resolveLocalAsset, swarmAccess.value],
+    );
+    function renderMarkdownWith(value: string, activeComponents: MarkdownComponents) {
       return renderMarkdown(markdownSource(value), {
         remarkPlugins: remarkPlugins as Parameters<typeof renderMarkdown>[1] extends { remarkPlugins?: infer R } ? R : never,
         rehypePlugins: rehypePlugins as Parameters<typeof renderMarkdown>[1] extends { rehypePlugins?: infer H } ? H : never,
@@ -388,8 +399,28 @@ export default tsxComponent(function RichMessage(_props: {
           url.startsWith('sidecar://') || localReference(url) || isBareRelativeAssetPath(url)
             ? url
             : defaultUrlTransform(url),
-        components,
+        components: activeComponents,
       });
+    }
+    function renderSlide(value: string) {
+      return renderMarkdownWith(value, slideComponents);
+    }
+    const components = readComponents<MarkdownComponents>(
+      () => buildComponents(true),
+      [
+        threadId,
+        streaming,
+        documentPath,
+        siblingFiles,
+        resolveLocalAsset,
+        swarmAccess.value,
+        remarkPlugins,
+        rehypePlugins,
+        slideComponents,
+      ],
+    );
+    function renderText(value: string) {
+      return renderMarkdownWith(value, components);
     }
     const parts = writingBlocks ? readParts(() => splitWritingBlocks(safeText), [safeText]) : undefined;
     const body = readRendered(

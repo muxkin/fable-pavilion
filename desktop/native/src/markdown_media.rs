@@ -1,6 +1,6 @@
 use crate::history_media::{MissingAttachment, Source};
 use anyhow::{Context, Result, ensure};
-use pulldown_cmark::{Event, Parser, Tag};
+use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 use regex::Regex;
 use std::{
     collections::HashSet,
@@ -64,30 +64,145 @@ pub(crate) fn extract_html_img_srcs(html: &str) -> Vec<String> {
     results
 }
 
-/// Extracts local image references from a Markdown document, covering standard
-/// `![alt](url)`, reference-style `![alt][id]` + `[id]: url`, and HTML `<img src="...">`.
-pub(crate) fn extract_markdown_image_refs(content: &str) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut refs = Vec::new();
-    let mut push = |raw: String| {
-        let trimmed = raw.trim().to_owned();
-        if !trimmed.is_empty() && !is_external_url(&trimmed) && seen.insert(trimmed.clone()) {
-            refs.push(trimmed);
-        }
+pub(crate) fn is_carousel_fence_info(info: &str) -> bool {
+    info.split_whitespace()
+        .next()
+        .is_some_and(|lang| lang.eq_ignore_ascii_case("carousel"))
+}
+
+fn next_fence(line: &str, active: Option<(char, usize)>) -> Option<(char, usize)> {
+    let trimmed_spaces = line.trim_start_matches(' ');
+    if line.len() - trimmed_spaces.len() > 3 {
+        return active;
+    }
+    let Some(first) = trimmed_spaces.chars().next() else {
+        return active;
     };
+    if first != '`' && first != '~' {
+        return active;
+    }
+    let count = trimmed_spaces.chars().take_while(|&c| c == first).count();
+    if count < 3 {
+        return active;
+    }
+    let rest = &trimmed_spaces[count..];
+    if let Some((ch, len)) = active {
+        if first == ch && count >= len && rest.trim().is_empty() {
+            None
+        } else {
+            active
+        }
+    } else if first == '`' && rest.contains('`') {
+        None
+    } else {
+        Some((first, count))
+    }
+}
+
+fn is_slide_separator(line: &str) -> bool {
+    let trimmed = line.trim_matches(|c| c == ' ' || c == '\t');
+    let Some(inner) = trimmed
+        .strip_prefix("<!--")
+        .and_then(|s| s.strip_suffix("-->"))
+    else {
+        return false;
+    };
+    inner.trim().eq_ignore_ascii_case("slide")
+}
+
+fn trim_slide_lines(lines: &[&str]) -> String {
+    let start = lines
+        .iter()
+        .position(|line| !line.trim_matches(|c| c == ' ' || c == '\t').is_empty())
+        .unwrap_or(lines.len());
+    let end = lines
+        .iter()
+        .rposition(|line| !line.trim_matches(|c| c == ' ' || c == '\t').is_empty())
+        .map(|i| i + 1)
+        .unwrap_or(start);
+    lines[start..end].join("\n")
+}
+
+pub(crate) fn split_carousel_slides(source: &str) -> Vec<String> {
+    let normalized = source.replace("\r\n", "\n").replace('\r', "\n");
+    let mut slides = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+
+    for line in normalized.split('\n') {
+        let prev_fence = fence;
+        fence = next_fence(line, fence);
+        if fence.is_none() && prev_fence.is_none() && is_slide_separator(line) {
+            let slide = trim_slide_lines(&current);
+            if !slide.trim().is_empty() {
+                slides.push(slide);
+            }
+            current.clear();
+            continue;
+        }
+        current.push(line);
+    }
+
+    let last = trim_slide_lines(&current);
+    if !last.trim().is_empty() {
+        slides.push(last);
+    }
+    slides
+}
+
+fn push_image_ref(raw: String, seen: &mut HashSet<String>, refs: &mut Vec<String>) {
+    let trimmed = raw.trim().to_owned();
+    if !trimmed.is_empty() && !is_external_url(&trimmed) && seen.insert(trimmed.clone()) {
+        refs.push(trimmed);
+    }
+}
+
+fn extract_markdown_image_refs_inner(
+    content: &str,
+    allow_carousel: bool,
+    seen: &mut HashSet<String>,
+    refs: &mut Vec<String>,
+) {
+    let mut carousel_body: Option<String> = None;
     for event in Parser::new(content) {
         match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info)))
+                if allow_carousel && is_carousel_fence_info(&info) =>
+            {
+                carousel_body = Some(String::new());
+            }
+            Event::Text(text) if carousel_body.is_some() => {
+                if let Some(buf) = carousel_body.as_mut() {
+                    buf.push_str(&text);
+                }
+            }
+            Event::End(TagEnd::CodeBlock) if carousel_body.is_some() => {
+                if let Some(body) = carousel_body.take() {
+                    for slide in split_carousel_slides(&body) {
+                        extract_markdown_image_refs_inner(&slide, false, seen, refs);
+                    }
+                }
+            }
             Event::Start(Tag::Image { dest_url, .. }) => {
-                push(dest_url.to_string());
+                push_image_ref(dest_url.to_string(), seen, refs);
             }
             Event::Html(html) | Event::InlineHtml(html) => {
                 for src in extract_html_img_srcs(&html) {
-                    push(src);
+                    push_image_ref(src, seen, refs);
                 }
             }
             _ => {}
         }
     }
+}
+
+/// Extracts local image references from a Markdown document, covering standard
+/// `![alt](url)`, reference-style `![alt][id]` + `[id]: url`, HTML `<img src="...">`,
+/// and images inside `carousel` fenced blocks.
+pub(crate) fn extract_markdown_image_refs(content: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut refs = Vec::new();
+    extract_markdown_image_refs_inner(content, true, &mut seen, &mut refs);
     refs
 }
 
@@ -389,6 +504,35 @@ mod tests {
         assert!(refs.contains(&"./figs/ref.jpg".to_owned()));
         assert!(refs.contains(&"../assets/arch.svg".to_owned()));
         assert!(!refs.iter().any(|r| r.contains("example.com")));
+    }
+
+    #[test]
+    fn extracts_images_inside_carousel_blocks_and_ignores_other_code_fences() {
+        let md = concat!(
+            "````carousel\n",
+            "![plan A](./figs/plan_a.png)\n",
+            "<!-- slide -->\n",
+            "```md\n",
+            "<!-- slide -->\n",
+            "![nested literal](./figs/literal.png)\n",
+            "```\n",
+            "<!-- slide -->\n",
+            "![plan B](./figs/plan_b.jpg)\n",
+            "````\n",
+            "```markdown\n",
+            "![code example](./figs/code.png)\n",
+            "```\n"
+        );
+        let refs = extract_markdown_image_refs(md);
+        assert!(refs.contains(&"./figs/plan_a.png".to_owned()));
+        assert!(refs.contains(&"./figs/plan_b.jpg".to_owned()));
+        assert!(!refs.contains(&"./figs/literal.png".to_owned()));
+        assert!(!refs.contains(&"./figs/code.png".to_owned()));
+
+        let slides = split_carousel_slides(
+            "slide 1\r\n<!-- slide -->\r\n```html\r\n<!-- slide -->\r\n\r\n```\r\n<!-- SLIDE -->\r\nslide 3",
+        );
+        assert_eq!(slides, vec!["slide 1", "```html\n<!-- slide -->\n\n```", "slide 3"]);
     }
 
     #[test]

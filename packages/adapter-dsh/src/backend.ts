@@ -206,6 +206,7 @@ export class DshBackend extends EventEmitter implements AgentBackend {
         steer: writesEnabled,
         interrupt: writesEnabled,
         modelSettings: writesEnabled,
+        modelSettingControls: { planMode: false, serviceTier: false },
         questions: writesEnabled,
         approvals: writesEnabled,
         permissionRequests: false as const,

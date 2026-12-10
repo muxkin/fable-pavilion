@@ -100,6 +100,7 @@ export class DesktopAdapter extends EventEmitter implements DesktopBackend {
         steer: writesEnabled,
         interrupt: writesEnabled,
         modelSettings: writesEnabled,
+        modelSettingControls: { planMode: writesEnabled, serviceTier: writesEnabled },
         questions: writesEnabled,
         approvals: writesEnabled,
         permissionRequests: writesEnabled ? 'experimental' : false,

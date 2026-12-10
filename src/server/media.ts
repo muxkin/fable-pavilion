@@ -11,6 +11,7 @@ import type { Message } from '../shared/types.js';
 import { inlineExtensions } from './content-media.js';
 import { loadStorage, signedDownload } from './object-storage.js';
 import { remarkFileCitations } from '../shared/attachments.js';
+import { splitCarouselSlides } from '../shared/carousel-slides.js';
 
 export const mediaTypes: Record<string, string> = {
   '.png': 'image/png',
@@ -115,37 +116,53 @@ function extractHtmlImgSrcs(html: string): string[] {
 }
 
 export function attachmentLinks(text: string): string[] {
-  const tree = markdown.runSync(markdown.parse(text)) as Root;
-  const definitions = new Map<string, string>();
-  const links: string[] = [],
-    references: string[] = [];
-  function visit(node: Nodes) {
-    if (node.type === 'link' || node.type === 'image') links.push(node.url);
-    if (node.type === 'html') links.push(...extractHtmlImgSrcs(node.value));
-    if (node.type === 'definition') definitions.set(node.identifier, node.url);
-    if (node.type === 'linkReference' || node.type === 'imageReference') references.push(node.identifier);
-    if ('children' in node) for (const child of node.children) visit(child);
-  }
-  visit(tree);
-  for (const id of references) if (definitions.has(id)) links.push(definitions.get(id)!);
-  return links;
+  const collect = (source: string, allowCarousel: boolean): string[] => {
+    const tree = markdown.runSync(markdown.parse(source)) as Root;
+    const definitions = new Map<string, string>();
+    const links: string[] = [],
+      references: string[] = [];
+    function visit(node: Nodes) {
+      if (node.type === 'link' || node.type === 'image') links.push(node.url);
+      if (node.type === 'html') links.push(...extractHtmlImgSrcs(node.value));
+      if (node.type === 'definition') definitions.set(node.identifier, node.url);
+      if (node.type === 'linkReference' || node.type === 'imageReference') references.push(node.identifier);
+      if (allowCarousel && node.type === 'code' && node.lang?.toLowerCase() === 'carousel') {
+        for (const slide of splitCarouselSlides(node.value)) {
+          links.push(...collect(slide, false));
+        }
+      }
+      if ('children' in node) for (const child of node.children) visit(child);
+    }
+    visit(tree);
+    for (const id of references) if (definitions.has(id)) links.push(definitions.get(id)!);
+    return links;
+  };
+  return collect(text, true);
 }
 
 function markdownImageLinks(text: string): string[] {
-  const tree = markdown.runSync(markdown.parse(text)) as Root;
-  const definitions = new Map<string, string>();
-  const images: string[] = [],
-    references: string[] = [];
-  function visit(node: Nodes) {
-    if (node.type === 'image') images.push(node.url);
-    if (node.type === 'html') images.push(...extractHtmlImgSrcs(node.value));
-    if (node.type === 'definition') definitions.set(node.identifier, node.url);
-    if (node.type === 'imageReference') references.push(node.identifier);
-    if ('children' in node) for (const child of node.children) visit(child);
-  }
-  visit(tree);
-  for (const id of references) if (definitions.has(id)) images.push(definitions.get(id)!);
-  return images.filter((value) => value && !/^(?:https?:|data:|blob:|\/\/)/i.test(value));
+  const collect = (source: string, allowCarousel: boolean): string[] => {
+    const tree = markdown.runSync(markdown.parse(source)) as Root;
+    const definitions = new Map<string, string>();
+    const images: string[] = [],
+      references: string[] = [];
+    function visit(node: Nodes) {
+      if (node.type === 'image') images.push(node.url);
+      if (node.type === 'html') images.push(...extractHtmlImgSrcs(node.value));
+      if (node.type === 'definition') definitions.set(node.identifier, node.url);
+      if (node.type === 'imageReference') references.push(node.identifier);
+      if (allowCarousel && node.type === 'code' && node.lang?.toLowerCase() === 'carousel') {
+        for (const slide of splitCarouselSlides(node.value)) {
+          images.push(...collect(slide, false));
+        }
+      }
+      if ('children' in node) for (const child of node.children) visit(child);
+    }
+    visit(tree);
+    for (const id of references) if (definitions.has(id)) images.push(definitions.get(id)!);
+    return images;
+  };
+  return collect(text, true).filter((value) => value && !/^(?:https?:|data:|blob:|\/\/)/i.test(value));
 }
 
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.avif', '.ico', '.svg']);

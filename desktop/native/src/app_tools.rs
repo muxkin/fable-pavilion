@@ -82,8 +82,16 @@ impl AppTools {
     }
 
     pub async fn refresh(&self) -> Catalog {
+        self.refresh_catalog(true).await
+    }
+
+    pub(crate) async fn connected(&self) -> bool {
+        !self.refresh_catalog(false).await.0.is_empty()
+    }
+
+    async fn refresh_catalog(&self, use_cache: bool) -> Catalog {
         let _refresh = self.refreshing.lock().await;
-        {
+        if use_cache {
             let cache = self.cached.lock().expect("catalog mutex poisoned");
             if cache
                 .0

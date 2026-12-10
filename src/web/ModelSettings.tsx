@@ -2,18 +2,18 @@ import { tsxComponent } from './tsx-component';
 import { shallowRef } from 'vue';
 import { watchRender, writeRef, useExternalSnapshot } from './render-effects';
 import { deviceSession } from './device-session';
-import type { ThreadView, Operation } from '../shared/types';
+import type { ThreadView, Operation, GatewayStatus, ModelSettingControls } from '../shared/types';
 import type { ModelChoice } from '../shared/backends';
 import { Icon } from './Icon';
 export type ModelUpdate = {
   model: string;
   effort: string;
-  mode: 'default' | 'plan';
-  serviceTier: string;
+  mode?: 'default' | 'plan';
+  serviceTier?: string;
   expectedModel: string | null;
   expectedEffort: string | null;
-  expectedServiceTier: string | null;
-  expectedMode: 'default' | 'plan';
+  expectedServiceTier?: string | null;
+  expectedMode?: 'default' | 'plan';
 };
 const effortNames: Record<string, string> = {
   default: '原生默认',
@@ -41,7 +41,27 @@ export function modelLabel(name: string | null) {
       .trim() || '选择模型'
   );
 }
-export function settingsUpdate(view: ThreadView, mode: 'default' | 'plan'): ModelUpdate {
+export function modelSettingControls(
+  capabilities: GatewayStatus['capabilities'] | undefined,
+  view: ThreadView | null,
+): ModelSettingControls {
+  if (!capabilities?.modelSettings) return { planMode: false, serviceTier: false };
+  // Older adapters do not report individual controls. Keep their original behavior.
+  return (
+    view?.modelSettingControls ??
+    capabilities.modelSettingControls ??
+    { planMode: capabilities.queue, serviceTier: capabilities.queue }
+  );
+}
+export function writableModelSettings(update: ModelUpdate, controls: ModelSettingControls): ModelUpdate {
+  const { mode, expectedMode, serviceTier, expectedServiceTier, ...model } = update;
+  return {
+    ...model,
+    ...(controls.planMode ? { mode, expectedMode } : {}),
+    ...(controls.serviceTier ? { serviceTier, expectedServiceTier } : {}),
+  };
+}
+export function settingsUpdate(view: ThreadView, mode: 'default' | 'plan'): Required<ModelUpdate> {
   return {
     model: view.model ?? '',
     effort: view.reasoningEffort ?? '',

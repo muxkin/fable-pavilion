@@ -28,6 +28,7 @@ export const infoSchema = z
     capabilities: z.object(Object.fromEntries(names.map((k) => [k, capability]))),
   })
   .passthrough();
+const modelSettingControls = z.object({ planMode: z.boolean(), serviceTier: z.boolean() });
 export const statusSchema = z.object({
   connected: z.boolean(),
   desktopVersion: z.string().nullable(),
@@ -39,6 +40,7 @@ export const statusSchema = z.object({
     steer: z.boolean(),
     interrupt: z.boolean(),
     modelSettings: z.boolean(),
+    modelSettingControls: modelSettingControls.optional(),
     nextMessageModel: z.boolean().optional(),
     questions: z.boolean(),
     approvals: z.boolean(),
@@ -63,6 +65,7 @@ export const threadSchema = z
     messages: z.array(message),
     requests: z.array(z.object({ id: z.string(), kind: z.string() }).passthrough()),
     canSend: z.boolean(),
+    modelSettingControls: modelSettingControls.optional(),
     canResumeForSend: z.boolean().optional(),
     textOnlySend: z.boolean().optional(),
     canSendFileReferences: z.boolean().optional(),

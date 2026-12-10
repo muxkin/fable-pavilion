@@ -27,6 +27,9 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[path = "desktop_item_pages.rs"]
+mod item_pages;
+
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(1200);
 const APP_SERVER_CHECK_INTERVAL: Duration = Duration::from_secs(6);
@@ -62,6 +65,7 @@ pub(super) async fn run(
     let mut previous = None;
     let mut last_status = String::from("notLoaded");
     let mut last_active = false;
+    let mut pages = item_pages::ItemPages::default();
     let mut force_refresh = false;
     let mut pending_settings: Option<(String, String, Option<Instant>)> = None;
     let mut pending_controls: Option<(Value, String, Option<Instant>)> = None;
@@ -75,6 +79,7 @@ pub(super) async fn run(
                 {
                     activity = latest;
                 }
+                pages.expand(tools, &anchor, id, activity.active_turn.as_ref().and(activity.live_turn.as_mut()));
                 last_status = activity.status.clone();
                 last_active = activity.status == "active";
                 let poll_delay = if last_active || activity.pending {
@@ -376,6 +381,7 @@ fn read_view(
     thread["activeTurnId"] = json!(activity.active_turn);
     thread["canResumeForSend"] = json!(activity.can_send);
     thread["textOnlySend"] = json!(!local_stdio);
+    thread["modelSettingControls"] = json!({"planMode":false,"serviceTier":false});
     thread["canSendFileReferences"] = json!(true);
     thread["pendingRequests"] = json!(usize::from(activity.pending));
     thread["requests"] = json!(requests);

@@ -4,7 +4,8 @@ import { registerWorkbenchFixture } from '../lib/messaging-smoke.js';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { config, host, store, registry, close } from './v2-fixture.js';
+import { config, host, native, store, registry, close } from './v2-fixture.js';
+import { TURN } from '../../test/helpers.js';
 import { DeliveryError } from '../../src/server/delivery-error.js';
 import { RpcError } from '../../src/shared/rpc.js';
 
@@ -147,6 +148,37 @@ try {
   await expect(draft).toBeEnabled({ timeout: 20000 });
   await expect(feedback.filter({ hasText: '待确认' })).toHaveCount(0);
   await noPendingJournal();
+
+  native.current.requests = [{
+    id: 'delivery-approval',
+    method: 'item/commandExecution/requestApproval',
+    params: { turnId: TURN, command: 'printf fixture' },
+  }];
+  native.revision++;
+  native.snapshot();
+  mode = 'uncertain';
+  const approval = page.locator('.request-card[data-request-kind="command"]');
+  await approval.getByRole('button', { name: '拒绝', exact: true }).click();
+  const responseFeedback = page.locator('.composer .delivery-feedback.waiting');
+  await expect(responseFeedback).toBeVisible();
+  const responseId = await responseFeedback.getAttribute('data-operation-id');
+  expect(store.operation(responseId)?.state).toBe('uncertain');
+  const responseExecutions = executions;
+  native.current.requests = [];
+  native.revision++;
+  native.snapshot();
+  await expect(approval).toHaveCount(0);
+  const checkResponse = responseFeedback.getByRole('button', { name: '核对状态' });
+  await checkResponse.click();
+  await expect(checkResponse).toBeEnabled();
+  await page.reload();
+  await expect(responseFeedback).toHaveAttribute('data-operation-id', responseId);
+  store.updateOperation(responseId, 'completed');
+  await checkResponse.click();
+  await expect(responseFeedback).toHaveCount(0);
+  await noPendingJournal();
+  expect(executions).toBe(responseExecutions);
+  checks.push('desktop dismissal leaves a mobile response uncertain across reload until its own receipt is confirmed');
   expect(errors).toEqual([]);
 } catch (error) {
   errors.push(error.message);

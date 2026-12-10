@@ -591,19 +591,36 @@ async fn execute_command(
                     .await;
             let reply = match reply {
                 Ok(reply) if reply["error"]["code"].as_i64() == Some(-32601) => {
-                    call_and_drain(
-                        transport,
-                        "thread/resume",
-                        json!({
-                            "threadId": id,
-                            "excludeTurns": true,
-                            "model": input["model"],
-                            "serviceTier": input.get("serviceTier").and_then(|t| (t != "default").then_some(t)),
-                        }),
-                        state,
-                        RPC_TIMEOUT,
-                    )
-                    .await
+                    state.plan_mode_supported = false;
+                    state.publish();
+                    if input
+                        .get("mode")
+                        .is_some_and(|mode| *mode != view.thread["mode"])
+                    {
+                        return Outcome::Rejected("此版本的 Codex 不支持切换计划模式".into());
+                    }
+                    let mut params = json!({
+                        "threadId": id,
+                        "excludeTurns": true,
+                        "model": input["model"],
+                        "config": {"model_reasoning_effort": input["effort"]},
+                    });
+                    if let Some(tier) = input.get("serviceTier") {
+                        params["serviceTier"] = if tier == "default" {
+                            Value::Null
+                        } else {
+                            tier.clone()
+                        };
+                    }
+                    let reply =
+                        call_and_drain(transport, "thread/resume", params, state, RPC_TIMEOUT).await;
+                    if let Ok(response) = &reply
+                        && response["error"].is_null()
+                        && !settings::resume_confirms_model(&input, &view.thread, &response["result"])
+                    {
+                        return Outcome::Uncertain;
+                    }
+                    reply
                 }
                 other => other,
             };

@@ -1,5 +1,20 @@
 # 更新记录
 
+## 1.0.20 — 2026-12-10
+
+- **Markdown `carousel` 轮播块支持**：
+  - 支持渲染 ` ```carousel ` / ` ````carousel ` / `~~~carousel` 围栏块与 `<!-- slide -->` 幻灯片分隔符（保留嵌套代码块中的字面分隔符，并对嵌套 `carousel` 做递归保护）。
+  - 提供上一页/下一页切换、页码圆点直跳、键盘左右键与移动端滑动手势，以及一键切换「并排」多栏对比视图；轮播内图片以舞台大图和完整折行说明呈现，并保留点击灯箱放大、复制与下载能力。
+  - 同步更新服务端媒体链接解析，确保仅在 `carousel` 块中引用的本地图片与 Markdown 文档 1-hop 关联图片可通过鉴权加载，同时继续拒绝普通代码块中的字面路径。
+- **Codex 会话控制与实时同步优化**：
+  - 工作台按会话与连接方式细粒度展示计划模式（`planMode`）与服务档位（`serviceTier`）控制开关，避免不支持该项的轮询会话出现无效切换。
+  - 优化手机端回答/审批待确认状态核对体验及 Codex 桌面长回合多页消息补齐。
+
+## Rust 桌面适配器 1.0.20 — 2026-12-10
+
+- **Markdown `carousel` 块本地媒体与文档引用鉴权**：`markdown_media.rs` 与 `history_media.rs` 支持解析 `carousel` 围栏块各页中的图片与本地文件引用（忽略嵌套代码块与普通代码围栏），使 Antigravity、Codex 与 DSH 会话和 Markdown 文档中的轮播图片可正常加载。
+- **Codex 连接状态探测、模型控制细粒度声明与桌面长回合分页**：`codex_backend.rs`、`codex_service.rs`、`plugin_server.rs` 与 `settings.rs` 补充 `codex/refresh` 连接探测、`modelSettingControls` 能力回传与模型设置回执核对；`codex_live/desktop_item_pages.rs` 支持多页补齐 Codex 桌面长回合的消息与工具活动条目。
+
 ## Rust 桌面适配器 1.0.19 — 2026-12-06
 
 - 电脑登录并授权后，工作台配对持续有效，直到解除配对或撤销授权。修复旧版在配对 30 天后将仍获账号授权的电脑显示为离线的问题。

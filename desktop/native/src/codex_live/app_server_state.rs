@@ -22,6 +22,7 @@ pub(super) struct StreamState<'a> {
     state: Value,
     pub(super) updates: &'a watch::Sender<Option<Arc<View>>>,
     pub(super) needs_publish: bool,
+    pub(super) plan_mode_supported: bool,
 }
 
 impl<'a> StreamState<'a> {
@@ -47,6 +48,7 @@ impl<'a> StreamState<'a> {
             }),
             updates,
             needs_publish: false,
+            plan_mode_supported: true,
         }
     }
 
@@ -477,6 +479,7 @@ impl<'a> StreamState<'a> {
         view.app_tools = true;
         view.app_server = true;
         view.app_server_live = true;
+        view.thread["modelSettingControls"]["planMode"] = json!(self.plan_mode_supported);
         view.thread["canSendFileReferences"] = json!(true);
         view.thread["canSteer"] =
             json!(view.thread["activeTurnId"].is_string() && view.thread["pendingRequests"] == 0);

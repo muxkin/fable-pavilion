@@ -1,0 +1,248 @@
+.markdown .carousel-block {
+  min-width: 0;
+  max-width: 100%;
+  margin: 12px 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-subtle);
+  color: var(--ink);
+  overflow: hidden;
+}
+
+.markdown .carousel-block:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.markdown .carousel-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--muted);
+  font:
+    12px/1.4 system-ui,
+    sans-serif;
+}
+
+.carousel-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.carousel-counter {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  margin-right: auto;
+}
+
+.carousel-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.markdown .carousel-toolbar button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 30px;
+  min-width: 30px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  color: var(--muted);
+  font: inherit;
+}
+
+.markdown .carousel-toolbar button:hover:not(:disabled),
+.markdown .carousel-toolbar button[aria-pressed='true'] {
+  color: var(--accent);
+  background: var(--soft);
+}
+
+.markdown .carousel-toolbar button:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+.carousel-stage {
+  min-width: 0;
+  padding: 14px 16px;
+}
+
+.carousel-stage.is-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
+  gap: 12px;
+  padding: 12px;
+}
+
+.carousel-slide {
+  min-width: 0;
+}
+
+.carousel-slide[hidden] {
+  display: none;
+}
+
+.carousel-stage.is-grid .carousel-slide {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.carousel-slide-badge {
+  align-self: flex-start;
+  margin-bottom: 8px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.carousel-slide-body {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.carousel-slide-body > :first-child {
+  margin-top: 0;
+}
+
+.carousel-slide-body > :last-child {
+  margin-bottom: 0;
+}
+
+/* Present images in carousel slides at full readable stage scale instead of compact chat thumbnails. */
+.carousel-slide .attachment-media {
+  display: flex;
+  width: 100%;
+  justify-content: center;
+  margin: 4px 0;
+}
+
+.carousel-slide .attachment-media > .media {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  margin: 0;
+}
+
+.carousel-slide .attachment-media .image-thumbnail {
+  max-width: 100%;
+  width: fit-content;
+  border-radius: 10px;
+}
+
+.carousel-slide .image-thumbnail img {
+  display: block;
+  max-width: 100%;
+  max-height: min(520px, 65vh);
+  width: auto;
+  height: auto;
+  object-fit: contain;
+}
+
+.carousel-stage.is-grid .carousel-slide .image-thumbnail img {
+  max-height: min(360px, 48vh);
+}
+
+.carousel-slide .attachment-media-loading {
+  width: min(100%, 360px);
+  height: 200px;
+}
+
+.carousel-slide .attachment-caption {
+  max-width: 100%;
+  margin-top: 8px;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: unset;
+  text-align: center;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.carousel-footer {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  padding: 6px 12px 10px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.carousel-dots {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 6px;
+}
+
+.markdown .carousel-footer .carousel-dot {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 8px;
+  height: 8px;
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--line);
+  transition:
+    width 0.18s ease,
+    background-color 0.18s ease;
+}
+
+.markdown .carousel-footer .carousel-dot::before {
+  content: '';
+  position: absolute;
+  inset: -8px -4px;
+}
+
+.markdown .carousel-footer .carousel-dot:hover {
+  background: var(--muted);
+}
+
+.markdown .carousel-footer .carousel-dot.is-active {
+  width: 22px;
+  background: var(--accent);
+}
+
+@media (max-width: 480px) {
+  .markdown .carousel-toolbar {
+    padding-inline: 8px;
+  }
+  .carousel-stage {
+    padding: 10px 10px;
+  }
+  .carousel-stage.is-grid {
+    grid-template-columns: 1fr;
+    padding: 10px;
+  }
+  .carousel-slide .image-thumbnail img {
+    max-height: min(400px, 58vh);
+  }
+}

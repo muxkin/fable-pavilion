@@ -1007,7 +1007,8 @@ impl Adapter for Dsh {
             None
         };
         json!({"connected":connected,"writesEnabled":writable,"supportedVersion":self.version == "0.2.1-rc.5",
-            "reason":reason,"capabilities":{"send":writable,"steer":writable,"interrupt":writable,"newThread":writable,"renameThread":writable,"queue":writable,"modelSettings":writable,"approvals":writable,"questions":writable,"openThread":writable}})
+            "reason":reason,"capabilities":{"send":writable,"steer":writable,"interrupt":writable,"newThread":writable,"renameThread":writable,"queue":writable,"modelSettings":writable,
+                "modelSettingControls":{"planMode":false,"serviceTier":false},"approvals":writable,"questions":writable,"openThread":writable}})
     }
     async fn read(&self, method: &str, params: &Value, query: &Value) -> Result<Option<Value>> {
         match method {

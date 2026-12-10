@@ -130,7 +130,12 @@ export interface PluginChoice {
   name: string;
   description: string;
 }
+export interface ModelSettingControls {
+  planMode: boolean;
+  serviceTier: boolean;
+}
 export interface ThreadView extends ThreadSummary {
+  modelSettingControls?: ModelSettingControls;
   historyUnavailable?: boolean;
   historyTrajectoryId?: string;
   historyStepCount?: number;
@@ -178,6 +183,7 @@ export interface GatewayStatus {
     steer: boolean;
     interrupt: boolean;
     modelSettings: boolean;
+    modelSettingControls?: ModelSettingControls;
     nextMessageModel?: boolean;
     questions: boolean;
     approvals: boolean;

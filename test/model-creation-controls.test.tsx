@@ -2,7 +2,7 @@ import { beforeEach, expect, it, vi } from 'vitest';
 import { createSSRApp } from 'vue';
 import { renderToString } from '@vue/server-renderer';
 import type { BackendInfo, ModelChoice } from '../src/shared/backends';
-import type { ThreadView } from '../src/shared/types';
+import type { ThreadView, GatewayStatus } from '../src/shared/types';
 
 const fixture = vi.hoisted(() => ({ models: [] as ModelChoice[] }));
 vi.mock('../src/web/device-session', () => ({
@@ -19,7 +19,7 @@ vi.mock('../src/web/desktop-keyboard', async () => {
   const { shallowRef } = await import('vue');
   return { useDesktopKeyboard: () => shallowRef(false) };
 });
-import { ModelSettings } from '../src/web/ModelSettings';
+import { ModelSettings, modelSettingControls, settingsUpdate, writableModelSettings } from '../src/web/ModelSettings';
 import { NewConversation } from '../src/web/NewConversation';
 import { ConversationControls } from '../src/web/ConversationControls';
 import { ChatComposer } from '../src/web/ChatComposer';
@@ -58,6 +58,23 @@ async function settings(effort: string | null = null) {
     }),
   );
 }
+it('uses current-thread model controls independently of queue and omits unsupported settings on save', () => {
+  const old = { modelSettings: true, queue: true } as GatewayStatus['capabilities'];
+  const live = { ...old, queue: false, modelSettingControls: { planMode: true, serviceTier: true } };
+  const snapshot = view('high');
+  expect(modelSettingControls(old, snapshot)).toEqual({ planMode: true, serviceTier: true });
+  expect(modelSettingControls({ ...old, queue: false }, snapshot)).toEqual({ planMode: false, serviceTier: false });
+  expect(modelSettingControls(live, snapshot)).toEqual({ planMode: true, serviceTier: true });
+  snapshot.modelSettingControls = { planMode: false, serviceTier: true };
+  const controls = modelSettingControls(live, snapshot);
+  expect(controls).toEqual({ planMode: false, serviceTier: true });
+  const update = settingsUpdate(snapshot, 'plan');
+  expect(writableModelSettings(update, controls)).not.toHaveProperty('mode');
+  expect(writableModelSettings(update, controls)).not.toHaveProperty('expectedMode');
+  expect(writableModelSettings(update, controls)).toMatchObject({ serviceTier: 'default', expectedServiceTier: null });
+  expect(writableModelSettings(update, { planMode: true, serviceTier: false })).not.toHaveProperty('serviceTier');
+  expect(modelSettingControls({ ...live, modelSettings: false }, snapshot)).toEqual({ planMode: false, serviceTier: false });
+});
 it('allows selecting a model with no independent reasoning setting', async () => {
   fixture.models = [model([])];
   const markup = await settings();

@@ -163,6 +163,21 @@ impl Local {
         }
     }
 
+    pub(crate) async fn connected(&self) -> bool {
+        let Some(desktop) = &self.desktop else {
+            return false;
+        };
+        let (ipc, tools, server) = tokio::join!(
+            desktop.ipc_available(),
+            desktop.tools.connected(),
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                crate::codex_goal::AppServer::connect(self.history.home()),
+            ),
+        );
+        ipc || tools || server.is_ok_and(|result| result.is_ok())
+    }
+
     pub(crate) async fn refresh(&self) -> Availability {
         let Some(desktop) = self.desktop.clone() else {
             return self.availability();

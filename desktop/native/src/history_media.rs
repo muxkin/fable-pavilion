@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 #[cfg(feature = "official-plugins")]
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 #[cfg(feature = "official-plugins")]
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 #[cfg(feature = "official-plugins")]
 use regex::Regex;
 use serde_json::{Value, json};
@@ -773,7 +773,7 @@ fn local_path(reference: &str, cwd: &Path) -> Result<PathBuf> {
 }
 
 #[cfg(feature = "official-plugins")]
-pub(crate) fn links(text: &str) -> impl Iterator<Item = String> {
+fn collect_links(text: &str, allow_carousel: bool, links: &mut Vec<String>) {
     static CITATION: OnceLock<Regex> = OnceLock::new();
     static ATTRIBUTE: OnceLock<Regex> = OnceLock::new();
     let citation = CITATION.get_or_init(|| {
@@ -786,9 +786,9 @@ pub(crate) fn links(text: &str) -> impl Iterator<Item = String> {
     let attribute = ATTRIBUTE.get_or_init(|| {
         Regex::new(r#"([\w-]+)\s*=\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"#).unwrap()
     });
-    let mut links = Vec::new();
     let mut prose = String::new();
     let mut excluded = 0usize;
+    let mut carousel_body: Option<String> = None;
     let citations = |prose: &str, links: &mut Vec<String>| {
         for directive in citation.captures_iter(prose) {
             let mut paths = attribute
@@ -810,6 +810,12 @@ pub(crate) fn links(text: &str) -> impl Iterator<Item = String> {
     };
     for event in Parser::new(text) {
         match event {
+            Event::Text(text) if carousel_body.is_some() => {
+                if let Some(buf) = carousel_body.as_mut() {
+                    buf.push_str(&text);
+                }
+                continue;
+            }
             Event::Text(text) if excluded == 0 => {
                 prose.push_str(&text);
                 continue;
@@ -818,8 +824,24 @@ pub(crate) fn links(text: &str) -> impl Iterator<Item = String> {
                 links.push(dest_url.to_string());
                 excluded += 1;
             }
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info)))
+                if allow_carousel
+                    && excluded == 0
+                    && crate::markdown_media::is_carousel_fence_info(&info) =>
+            {
+                carousel_body = Some(String::new());
+                excluded += 1;
+            }
             Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock) => excluded += 1,
-            Event::End(TagEnd::Link | TagEnd::Image | TagEnd::CodeBlock | TagEnd::HtmlBlock) => {
+            Event::End(TagEnd::CodeBlock) => {
+                excluded = excluded.saturating_sub(1);
+                if let Some(body) = carousel_body.take() {
+                    for slide in crate::markdown_media::split_carousel_slides(&body) {
+                        collect_links(&slide, false, links);
+                    }
+                }
+            }
+            Event::End(TagEnd::Link | TagEnd::Image | TagEnd::HtmlBlock) => {
                 excluded = excluded.saturating_sub(1);
             }
             Event::Html(html) | Event::InlineHtml(html) => {
@@ -827,10 +849,16 @@ pub(crate) fn links(text: &str) -> impl Iterator<Item = String> {
             }
             _ => {}
         }
-        citations(&prose, &mut links);
+        citations(&prose, links);
         prose.clear();
     }
-    citations(&prose, &mut links);
+    citations(&prose, links);
+}
+
+#[cfg(feature = "official-plugins")]
+pub(crate) fn links(text: &str) -> impl Iterator<Item = String> {
+    let mut links = Vec::new();
+    collect_links(text, true, &mut links);
     links.into_iter()
 }
 
@@ -863,6 +891,29 @@ mod citation_tests {
                 "./带\"引号{B}.txt",
                 "./下一条 {值}.txt",
             ]
+        );
+    }
+
+    #[test]
+    fn extracts_links_and_images_from_carousel_blocks_without_opening_regular_fences() {
+        let text = [
+            "````carousel",
+            "![A](/tmp/plan_a.png)",
+            "<!-- slide -->",
+            "```md",
+            "![literal](/tmp/literal.png)",
+            "```",
+            "<!-- slide -->",
+            "![B](/tmp/plan_b.jpg)",
+            "````",
+            "```text",
+            "![outside](/tmp/outside.png)",
+            "```",
+        ]
+        .join("\n");
+        assert_eq!(
+            links(&text).collect::<Vec<_>>(),
+            ["/tmp/plan_a.png", "/tmp/plan_b.jpg"]
         );
     }
 

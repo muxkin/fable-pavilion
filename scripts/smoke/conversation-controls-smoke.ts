@@ -1,12 +1,13 @@
-/** Isolated DSH controls UI regression; no production feedback or agent execution. */
+/** Isolated DSH and Codex conversation controls. */
 import { chromium, expect } from '@playwright/test';
 import { registerWorkbenchFixture } from '../lib/messaging-smoke.js';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, mkdtemp } from 'node:fs/promises';
+import { THREAD } from '../../test/helpers.js';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 process.env.TEST_DSH = '1';
-const { config, host, store, close } = await import('./v2-fixture.js');
-const output = process.env.TEST_OUTPUT ?? join(tmpdir(), 'remote-controls-qa');
+const { config, host, store, registry, native, close } = await import('./v2-fixture.js');
+const output = process.env.TEST_OUTPUT ?? (await mkdtemp(join(tmpdir(), 'remote-controls-qa-')));
 await mkdir(output, { recursive: true });
 const browser = await chromium.launch({
   channel: 'chrome',
@@ -38,8 +39,7 @@ try {
     'aria-checked',
     'true',
   );
-  await mkdir('/tmp/remote-controls-qa', { recursive: true });
-  await page.screenshot({ path: '/tmp/remote-controls-qa/mobile-permission.png' });
+  await page.screenshot({ path: join(output, 'mobile-permission.png') });
   const rect = await menu.boundingBox();
   expect(rect!.x).toBeGreaterThanOrEqual(0);
   expect(rect!.x + rect!.width).toBeLessThanOrEqual(390);
@@ -62,13 +62,61 @@ try {
   await page.getByRole('button', { name: '关闭工具' }).click();
   await page.setViewportSize({ width: 1440, height: 900 });
   await permission.click();
-  await page.screenshot({ path: '/tmp/remote-controls-qa/desktop-permission.png' });
+  await page.screenshot({ path: join(output, 'desktop-permission.png') });
   await page.getByRole('textbox', { name: '消息', exact: true }).click();
   await expect(menu).toBeHidden();
   await page.reload();
   await expect(permission).toContainText('只读');
+  // Advertise the same controls as a live Codex App Server without a follower queue.
+  const codex = registry.get();
+  const status = codex.status.bind(codex);
+  codex.status = () => {
+    const current = status();
+    return {
+      ...current,
+      capabilities: {
+        ...current.capabilities,
+        queue: false,
+        modelSettingControls: { planMode: true, serviceTier: true },
+      },
+    };
+  };
+  native.current.latestReasoningEffort = 'high';
+  codex.models = async () => ({
+    models: [
+      {
+        id: 'desktop-model', name: 'Fixture model', efforts: ['high'], defaultEffort: 'high',
+        speeds: [{ id: 'fast', name: 'Fast', description: 'Fixture speed' }],
+      },
+    ],
+    fetchedAt: null,
+    source: 'fixture',
+  });
+  const codexURL = new URL(config.origin);
+  codexURL.search = new URLSearchParams({
+    page: 'workbench', host: host.identity.peerId, backend: codex.id, thread: THREAD,
+  }).toString();
+  await page.goto(codexURL.href);
+  const tools = page.getByRole('button', { name: '工具', exact: true });
+  const plan = page.getByRole('switch', { name: '计划模式' });
+  const model = page.getByRole('button', { name: '模型设置', exact: true });
+  await tools.click();
+  await expect(plan).toBeEnabled();
+  await page.getByRole('button', { name: '关闭工具' }).click();
+  await model.click();
+  await expect(page.getByRole('radio', { name: '快速 · Fast', exact: true })).toBeVisible();
+  await page.keyboard.press('Escape');
+  const live = codex.view(THREAD);
+  if (!live) throw Error('Codex fixture did not publish its thread');
+  codex.emit('thread', {
+    ...live, revision: live.revision + 1, textOnlySend: true,
+    modelSettingControls: { planMode: false, serviceTier: false },
+  });
+  await expect(model).toBeDisabled();
+  await tools.click();
+  await expect(plan).toBeDisabled();
   expect(errors).toEqual([]);
-  console.log(JSON.stringify({ permission: true, plan: true, menu: true, errors }));
+  console.log(JSON.stringify({ permission: true, plan: true, menu: true, codexSettings: true, errors }));
 } catch (error) {
   await page.screenshot({ path: join(output, 'failure.png') }).catch(() => {});
   throw error;
