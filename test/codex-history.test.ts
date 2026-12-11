@@ -54,6 +54,12 @@ describe('Codex history overlap', () => {
     expect(mergeCodexHistory([history[0]], live)).toEqual([history[0], ...live]);
   });
 
+  it('keeps the first prompt when a later turn reuses its item id', () => {
+    const first = message('archive', 'user', 'First question', { nativeItemId: 'input', turnId: 'one' });
+    const next = message('input', 'user', 'Next question', { turnId: 'two' });
+    expect(mergeCodexHistory([first], [next])).toEqual([first, next]);
+  });
+
   it('keeps distinct native items and preserves history during a live connection gap', () => {
     const history = [message('rollout-1', 'assistant', 'Same words.', { nativeItemId: 'first' })];
     const live = [message('second', 'assistant', 'Same words.')];

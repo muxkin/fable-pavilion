@@ -98,11 +98,24 @@ export function mergeCodexHistory(history: Message[], live: Message[]): Message[
   if (!history.length) return live;
   if (!live.length) return history;
 
-  const positions = new Map(live.map((message, position) => [identity(message), position]));
+  const positions = new Map<string, number[]>();
+  for (let position = 0; position < live.length; position++) {
+    const key = identity(live[position]);
+    const candidates = positions.get(key);
+    if (candidates) candidates.push(position);
+    else positions.set(key, [position]);
+  }
   const pairs = new Map<number, number>();
   const used = new Set<number>();
-  for (let row = 0; row < history.length; row++) {
-    const position = positions.get(identity(history[row]));
+  for (let row = history.length - 1; row >= 0; row--) {
+    const saved = history[row];
+    const position = positions
+      .get(identity(saved))
+      ?.findLast(
+        (candidate) =>
+          !used.has(candidate) &&
+          (!saved.turnId || !live[candidate].turnId || saved.turnId === live[candidate].turnId),
+      );
     if (position === undefined) continue;
     pairs.set(row, position);
     used.add(position);

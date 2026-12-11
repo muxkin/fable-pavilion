@@ -648,7 +648,13 @@ impl Backend {
             return Outcome::Uncertain;
         }
         let mut updates = live.0.updates.clone();
-        let view = match timeout(Duration::from_secs(4), updates.wait_for(Option::is_some)).await {
+        // The gateway can still hold an older snapshot after the plugin confirms Open.
+        let ready = |snapshot: &Option<Arc<View>>| {
+            snapshot.as_ref().is_some_and(|view| {
+                view.is_ready_to_continue() && view.thread["canSend"] == true
+            })
+        };
+        let view = match timeout(Duration::from_secs(12), updates.wait_for(ready)).await {
             Ok(Ok(view)) => view.clone(),
             _ => None,
         };

@@ -942,8 +942,12 @@ for line in sys.stdin:
             "initialTurnsPage": {{"data": []}}
         }}}}))
     elif m == "turn/start":
+        content = msg["params"]["input"]
+        assert msg["params"]["threadId"] == tid
+        assert [part["text"] for part in content] == ["run ls"]
         print(json.dumps({{"method": "thread/status/changed", "params": {{"threadId": tid, "status": {{"type": "active", "activeFlags": ["waitingOnApproval"]}}}}}}))
         print(json.dumps({{"method": "turn/started", "params": {{"threadId": tid, "turn": {{"id": "turn-9", "status": "inProgress", "items": []}}}}}}))
+        print(json.dumps({{"method": "item/completed", "params": {{"threadId": tid, "turnId": "turn-9", "item": {{"id": "prompt-9", "type": "userMessage", "content": content}}}}}}))
         print(json.dumps({{"id": req_id, "result": {{"turn": {{"id": "turn-9", "status": "inProgress"}}}}}}))
         print(json.dumps({{
             "id": 77,
@@ -966,7 +970,7 @@ for line in sys.stdin:
         let (view_tx, mut view_rx) = watch::channel(None);
         let (send_reply_tx, send_reply_rx) = tokio::sync::oneshot::channel();
         let initial = Command {
-            kind: Action::Send {
+            kind: Action::FirstSend {
                 text: "run ls".into(),
                 files: Vec::new(),
                 tools: Vec::new(),
@@ -1035,11 +1039,18 @@ for line in sys.stdin:
         let recorded: Value = serde_json::from_str(&fs::read_to_string(&log_path)?)?;
         assert_eq!(recorded, json!({"decision": "accept"}));
         let final_view = view_rx.borrow().clone().unwrap();
-        assert!(
-            final_view
-                .messages
-                .iter()
-                .any(|m| m["text"] == "All done")
+        let transcript: Vec<_> = final_view
+            .messages
+            .iter()
+            .filter(|message| matches!(message["role"].as_str(), Some("user" | "assistant")))
+            .map(|message| (&message["role"], &message["text"]))
+            .collect();
+        assert_eq!(
+            transcript,
+            vec![
+                (&json!("user"), &json!("run ls")),
+                (&json!("assistant"), &json!("All done"))
+            ]
         );
         Ok(())
     }
