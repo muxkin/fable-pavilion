@@ -531,7 +531,7 @@ impl CodexServer {
                 let live = self.live(params, thread).cloned();
                 let local = self.local.clone().context("尚未配置 Codex")?;
                 return self.start_job(id, Duration::from_secs(35), async move {
-                    local.execute(thread, live.as_deref(), id, action).await
+                    local.execute(thread, live.as_ref(), id, action).await
                 });
             }
             "codex/result" => {
@@ -661,7 +661,9 @@ impl CodexServer {
                 }
                 // The stdio request loop holds &mut self across dispatch. No owned operation
                 // can start between this check and publishing the fence below.
-                if self.jobs.values().any(|(_, task)| !task.is_finished()) {
+                if self.jobs.values().any(|(_, task)| !task.is_finished())
+                    || self.local.as_ref().is_some_and(|local| local.owns_stdio())
+                {
                     return Ok(json!({"sdk":1,"held":false,"reason":"native-execution"}));
                 }
                 if self.voice.as_ref().is_some_and(|voice| !voice.finished()) {

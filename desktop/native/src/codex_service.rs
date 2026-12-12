@@ -224,6 +224,10 @@ impl Local {
         self.refreshing.store(false, Ordering::Release);
     }
 
+    pub(crate) fn owns_stdio(&self) -> bool {
+        self.desktop.as_ref().is_some_and(Desktop::owns_stdio)
+    }
+
     pub(crate) fn subscribe(&self, id: Uuid) -> Option<Arc<Thread>> {
         self.desktop.as_ref()?.subscribe(id)
     }
@@ -480,7 +484,7 @@ impl Local {
     pub(crate) async fn execute(
         &self,
         thread: Uuid,
-        live: Option<&Thread>,
+        live: Option<&Arc<Thread>>,
         request: Uuid,
         action: Action,
     ) -> Outcome {
@@ -501,7 +505,18 @@ impl Local {
             }
             return desktop.goals.change(thread, change).await;
         }
-        live.execute(action, request).await
+        let sending = matches!(action, Action::FirstSend { .. } | Action::Send { .. });
+        let outcome = live.execute(action, request).await;
+        if sending
+            && let Outcome::Accepted(turn) = &outcome
+            && !self
+                .history
+                .confirm_user_input(thread, turn, live.view.clone())
+                .await
+        {
+            return Outcome::Uncertain;
+        }
+        outcome
     }
 }
 

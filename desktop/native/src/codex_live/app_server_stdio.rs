@@ -125,9 +125,10 @@ impl StdioAppServer {
 
     pub(super) async fn next_message(&mut self) -> Result<Option<Value>> {
         loop {
-            self.buffer.clear();
+            // select! may cancel read_until after it appended part of a frame.
+            // Preserve the prefix until the complete JSON message has been consumed.
             let read = (&mut self.output)
-                .take((MAX_LINE + 1) as u64)
+                .take((MAX_LINE + 1 - self.buffer.len()) as u64)
                 .read_until(b'\n', &mut self.buffer)
                 .await?;
             if read == 0 {
@@ -143,9 +144,11 @@ impl StdioAppServer {
                 .position(|b| !b.is_ascii_whitespace())
                 .map(|start| &self.buffer[start..]);
             let Some(slice) = trimmed else {
+                self.buffer.clear();
                 continue;
             };
             let value: Value = serde_json::from_slice(slice)?;
+            self.buffer.clear();
             return Ok(Some(value));
         }
     }
@@ -201,5 +204,33 @@ impl StreamTransport {
                 server.shutdown().await;
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn resumes_a_partial_notification_after_select_cancels_the_read() -> Result<()> {
+        let mut child = Command::new("sh")
+            .args(["-c", r#"printf '%s\n' 'started"}' "#])
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let output = BufReader::new(child.stdout.take().unwrap());
+        let mut server = StdioAppServer {
+            child,
+            input: None,
+            output,
+            // read_until has consumed this prefix before another branch won select!.
+            buffer: br#"{"method":"turn/"#.to_vec(),
+            next_id: 1,
+        };
+        let msg = server.next_message().await?.unwrap();
+        assert_eq!(msg["method"], "turn/started");
+        assert!(server.buffer.is_empty());
+        server.shutdown().await;
+        Ok(())
     }
 }

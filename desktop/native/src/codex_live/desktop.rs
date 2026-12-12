@@ -34,6 +34,8 @@ mod app_server_stream;
 #[path = "app_server_tools.rs"]
 mod app_server_tools;
 pub(crate) use app_server_tools::permission_from_resume;
+#[path = "desktop_turn.rs"]
+mod desktop_turn;
 #[path = "desktop_tools.rs"]
 mod desktop_tools;
 #[cfg(test)]
@@ -86,6 +88,15 @@ impl Desktop {
         tokio::task::spawn_blocking(move || history.models()).await?
     }
 
+    pub(crate) fn owns_stdio(&self) -> bool {
+        self.threads
+            .lock()
+            .expect("desktop mutex poisoned")
+            .values()
+            .filter_map(Weak::upgrade)
+            .any(|thread| thread.stdio.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     pub fn subscribe(&self, id: Uuid) -> Option<Arc<Thread>> {
         let mut threads = self.threads.lock().expect("desktop mutex poisoned");
         threads.retain(|_, thread| thread.strong_count() > 0);
@@ -110,6 +121,7 @@ impl Desktop {
             commands,
             view,
             task,
+            stdio: Default::default(),
         });
         threads.insert(id, Arc::downgrade(&thread));
         Some(thread)
@@ -120,6 +132,7 @@ pub struct Thread {
     commands: mpsc::Sender<Command>,
     pub view: watch::Receiver<Option<Arc<View>>>,
     task: JoinHandle<()>,
+    stdio: std::sync::atomic::AtomicBool,
 }
 
 impl Drop for Thread {
@@ -139,11 +152,12 @@ impl Thread {
         view.reply_turns.contains(turn).then_some(true)
     }
 
-    pub async fn execute(&self, kind: Action, request: Uuid) -> Outcome {
+    pub async fn execute(self: &Arc<Self>, kind: Action, request: Uuid) -> Outcome {
         let (reply, result) = oneshot::channel();
         if self
             .commands
             .try_send(Command {
+                owner: Arc::downgrade(self),
                 kind,
                 request,
                 reply,
@@ -369,6 +383,7 @@ pub(super) fn native_input(text: &str, files: &[Attachment]) -> Result<(Vec<Valu
 }
 
 struct Command {
+    owner: Weak<Thread>,
     kind: Action,
     request: Uuid,
     reply: oneshot::Sender<Outcome>,

@@ -456,6 +456,17 @@ impl<'a> StreamState<'a> {
         }
     }
 
+    pub(super) fn note_start_reply(&mut self, turn: &Value) {
+        // A successful reply can precede turn/started. Do not arm the idle
+        // release timer in this gap or overwrite an earlier completion.
+        if turn["status"] == "inProgress"
+            && let Some(id) = turn["id"].as_str().filter(|id| !id.is_empty())
+        {
+            self.ensure_turn(id);
+            self.needs_publish = true;
+        }
+    }
+
     fn ensure_turn(&mut self, turn_id: &str) -> &mut Value {
         let turns = self.state["turns"].as_array_mut().expect("turns array");
         if let Some(pos) = turns.iter().position(|t| t["id"] == turn_id) {

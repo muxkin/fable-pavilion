@@ -265,8 +265,18 @@ impl Store {
              WHERE backend_id=?4 AND thread_id=?5 AND kind IN ('send','steer','respond')
                AND state IN ('dispatching','accepted','uncertain')
                AND (turn_id=?2 OR id=?6)
+               AND (kind<>'send' OR state='accepted' OR ?1 IN ('failed','interrupted') OR ?7)
                AND (state<>?1 OR turn_id IS NULL)",
         )?;
+        // A turn/start acknowledgement can be published before its input is saved.
+        let inputs: std::collections::HashSet<_> = view
+            .messages
+            .iter()
+            .filter(|m| {
+                m["role"] == "user" && (!view.app_server_live || m["nativeItemId"].is_string())
+            })
+            .filter_map(|m| m["turnId"].as_str())
+            .collect();
         for turn in &view.turns {
             if !matches!(
                 turn.state.as_str(),
@@ -280,7 +290,8 @@ impl Store {
                 now(),
                 backend,
                 thread,
-                turn.request
+                turn.request,
+                inputs.contains(turn.id.as_str())
             ])?;
         }
         drop(update);
@@ -407,6 +418,43 @@ fn operation(row: &Row<'_>, offset: usize) -> rusqlite::Result<Value> {
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn empty_turn_does_not_confirm_an_uncertain_send() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let mut store = Store::open(&state.path().join("state"))?;
+        let backend = crate::codex_backend::ID;
+        let thread = Uuid::new_v4();
+        let request = Uuid::new_v4();
+        let send = Action::Send {
+            text: "fixture".into(),
+            files: vec![],
+            tools: vec![],
+        };
+        store.begin_operation(backend, request, "phone", thread, &send)?;
+        let mut view: View = serde_json::from_value(json!({
+            "thread":{"id":thread}, "app_server_live":true, "epoch":Uuid::new_v4(),
+            "messages":[{"turnId":"old","role":"user","nativeItemId":"old-input"}],
+            "turns":[{"id":"fresh","state":"accepted","request":request}]
+        }))?;
+        let status = |store: &Store| -> Result<Value> {
+            Ok(store
+                .operation_for(backend, "phone", &request.to_string())?
+                .unwrap()["state"]
+                .clone())
+        };
+        store.observe_operations(backend, &thread.to_string(), &view)?;
+        assert_eq!(status(&store)?, "dispatching");
+        store.finish_operation(backend, request, Outcome::Uncertain)?;
+        view.turns[0].state = "completed".into();
+        store.observe_operations(backend, &thread.to_string(), &view)?;
+        assert_eq!(status(&store)?, "uncertain");
+        view.messages
+            .push(json!({"turnId":"fresh","role":"user","nativeItemId":"prompt"}));
+        store.observe_operations(backend, &thread.to_string(), &view)?;
+        assert_eq!(status(&store)?, "completed");
+        Ok(())
+    }
 
     #[test]
     fn confirms_an_uncertain_open_from_its_live_view() -> Result<()> {

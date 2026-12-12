@@ -13,8 +13,10 @@ use std::{
 };
 use uuid::Uuid;
 
+mod delivery;
 mod global_state;
 mod models;
+mod pages;
 pub(crate) use models::live_models;
 
 const PAGE_SIZE: usize = 30;
@@ -654,87 +656,6 @@ impl History {
             .read(&thread.to_string(), &mut file)?
             .contains(turn))
     }
-
-    fn read_page(
-        &self,
-        id: &str,
-        path: &Path,
-        cursor: Option<&str>,
-    ) -> Result<(Vec<Value>, Option<String>)> {
-        let mut file = self.open_rollout(path)?;
-        let length = file.metadata()?.len();
-        let end = cursor.map(str::parse::<u64>).transpose()?.unwrap_or(length);
-        ensure!(end <= length, "历史游标已失效");
-        let mut window = HISTORY_BYTES;
-        let mut read_end = end;
-        let (start, boundary, messages) = loop {
-            let start = end.saturating_sub(window);
-            let offset = start.saturating_sub(1);
-            file.seek(SeekFrom::Start(offset))?;
-            let mut bytes = Vec::with_capacity((read_end - offset) as usize);
-            (&mut file)
-                .take(read_end - offset)
-                .read_to_end(&mut bytes)?;
-            let first = if start == 0 {
-                0
-            } else {
-                bytes
-                    .iter()
-                    .position(|byte| *byte == b'\n')
-                    .map_or(bytes.len(), |position| position + 1)
-            };
-            let boundary = offset + first as u64;
-            let mut offset = boundary;
-            let mut messages = Vec::new();
-            for line in bytes[first..].split_inclusive(|byte| *byte == b'\n') {
-                if line.ends_with(b"\n") {
-                    if let Some(message) = rollout_message(line, id, offset, false) {
-                        messages.push((offset, message));
-                    }
-                }
-                offset += line.len() as u64;
-            }
-            // A large record or a suffix of internal events can hide the last visible message.
-            if start == 0 || !messages.is_empty() || window >= crate::history_media::MAX_LINE {
-                break (start, boundary, messages);
-            }
-            // Complete records in the newer suffix cannot contribute any rows.
-            // Retain the leading partial record so expanding still recovers it.
-            read_end = boundary;
-            window = (window * 2).min(crate::history_media::MAX_LINE);
-        };
-        let skipped = messages.len().saturating_sub(100);
-        let next = if skipped > 0 {
-            Some(messages[skipped].0.to_string())
-        } else {
-            (start > 0).then(|| {
-                // A single large record can span the entire window. Skip it without looping.
-                if boundary >= end {
-                    start.to_string()
-                } else {
-                    boundary.to_string()
-                }
-            })
-        };
-        let first_reply = messages.iter().skip(skipped).find_map(|(offset, message)| {
-            (message["role"] == "assistant" && message["phase"] != "commentary").then_some(*offset)
-        });
-        let replies = first_reply
-            .and_then(|offset| self.replies.page(id, &mut file, offset..end, length).ok());
-        Ok((
-            messages
-                .into_iter()
-                .skip(skipped)
-                .map(|(offset, mut message)| {
-                    if let Some(replies) = &replies {
-                        replies.mark(offset, &mut message);
-                    }
-                    message
-                })
-                .collect(),
-            next,
-        ))
-    }
 }
 
 fn read_thread(row: &Row<'_>, names: &HashMap<String, String>) -> rusqlite::Result<Thread> {
@@ -908,7 +829,6 @@ fn text_message(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
     #[test]
     fn goal_context_is_removed_from_normal_and_full_history() {
@@ -934,56 +854,6 @@ mod tests {
         record["payload"]["internal_chat_message_metadata_passthrough"]["content_item_kinds"] =
             json!(["goal.internal_context", "plain_text"]);
         assert_eq!(rollout(record).unwrap()["text"], quoted);
-    }
-
-    #[test]
-    fn history_pages_keep_a_large_reply_behind_the_completion_cursor() -> Result<()> {
-        let home = tempfile::tempdir()?;
-        let thread = Uuid::new_v4().to_string();
-        let database = Connection::open(home.path().join("state_5.sqlite"))?;
-        database.execute_batch(
-            "CREATE TABLE threads (id TEXT, title TEXT, cwd TEXT, archived INTEGER,
-                                   rollout_path TEXT, updated_at INTEGER);",
-        )?;
-        let relative = Path::new("sessions/rollout-test.jsonl");
-        database.execute(
-            "INSERT INTO threads VALUES (?1, 'Fixture', '/work', 0, ?2, 1000)",
-            params![thread, relative.to_str()],
-        )?;
-        std::fs::create_dir(home.path().join("sessions"))?;
-        let mut file = File::create(home.path().join(relative))?;
-        let mut append = |value: Value| -> Result<u64> {
-            let offset = file.stream_position()?;
-            serde_json::to_writer(&mut file, &value)?;
-            file.write_all(b"\n")?;
-            Ok(offset)
-        };
-        let turn = "fixture-turn";
-        append(json!({"type":"event_msg","payload":{"type":"task_started","turn_id":turn}}))?;
-        let answer = append(json!({"type":"response_item","payload":{
-            "type":"message", "id":"native-answer", "role":"assistant", "phase":"final_answer",
-            "internal_chat_message_metadata_passthrough":{"turn_id":turn},
-            "content":[{"type":"output_text","text":"answer ".repeat(110_000)}],
-        }}))?;
-        let completion = append(json!({"type":"event_msg","payload":{
-            "type":"task_complete", "turn_id":turn, "duration_ms":1750,
-        }}))?;
-        assert!(completion - answer > HISTORY_BYTES);
-        let history = History::open(home.path())?;
-        let (latest, cursor) = history.read_page(&thread, relative, None)?;
-        assert_eq!(latest.len(), 1);
-        assert_eq!(latest[0]["codex"]["durationMs"], 1750);
-        assert_eq!(cursor.as_deref(), Some(completion.to_string().as_str()));
-
-        let (older, next) = history.read_page(&thread, relative, cursor.as_deref())?;
-        assert_eq!(older.len(), 1);
-        assert_eq!(older[0]["id"], format!("rollout-{answer}"));
-        assert_eq!(older[0]["nativeItemId"], "native-answer");
-        assert_eq!(older[0]["turnId"], turn);
-        assert_eq!(older[0]["turnBoundary"], true);
-        assert_eq!(older[0]["truncated"], true);
-        assert!(next.is_none());
-        Ok(())
     }
 
     #[test]
