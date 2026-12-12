@@ -19,7 +19,13 @@ vi.mock('../src/web/desktop-keyboard', async () => {
   const { shallowRef } = await import('vue');
   return { useDesktopKeyboard: () => shallowRef(false) };
 });
-import { ModelSettings, modelSettingControls, settingsUpdate, writableModelSettings } from '../src/web/ModelSettings';
+import {
+  ModelSettings,
+  matchesModelQuery,
+  modelSettingControls,
+  settingsUpdate,
+  writableModelSettings,
+} from '../src/web/ModelSettings';
 import { NewConversation } from '../src/web/NewConversation';
 import { ConversationControls } from '../src/web/ConversationControls';
 import { ChatComposer } from '../src/web/ChatComposer';
@@ -74,6 +80,17 @@ it('uses current-thread model controls independently of queue and omits unsuppor
   expect(writableModelSettings(update, controls)).toMatchObject({ serviceTier: 'default', expectedServiceTier: null });
   expect(writableModelSettings(update, { planMode: true, serviceTier: false })).not.toHaveProperty('serviceTier');
   expect(modelSettingControls({ ...live, modelSettings: false }, snapshot)).toEqual({ planMode: false, serviceTier: false });
+});
+it('matches model names with or without separators and exposes native reasoning options', async () => {
+  const choice = { ...model(['persistent', 'future']), name: 'GPT-6.3-Astra' };
+  for (const query of ['6.3Astra', '6.3 astra', 'GPT-6.3-Astra', 'fixture-model'])
+    expect(matchesModelQuery(choice, query)).toBe(true);
+  expect(matchesModelQuery(choice, '6.2')).toBe(false);
+  fixture.models = [choice];
+  const markup = await settings('persistent');
+  expect(markup).toContain('持续推理');
+  expect(markup).toContain('future');
+  expect(markup).toContain('<button class="primary">用于新会话</button>');
 });
 it('allows selecting a model with no independent reasoning setting', async () => {
   fixture.models = [model([])];

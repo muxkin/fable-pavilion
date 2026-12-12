@@ -13,6 +13,10 @@ use std::{
 };
 use uuid::Uuid;
 
+mod global_state;
+mod models;
+pub(crate) use models::live_models;
+
 const PAGE_SIZE: usize = 30;
 const HISTORY_BYTES: u64 = 512 * 1024;
 const VISIBLE: &str = "archived=0 AND is_visible";
@@ -20,72 +24,11 @@ const PROJECT: &str = "COALESCE(threads.project_id,assignment.value)";
 const PROJECT_JOIN: &str = "LEFT JOIN json_each(?1) assignment ON assignment.key=threads.id";
 const FIELDS: &str = "threads.id,COALESCE(name,title),cwd,updated_at_ms,COALESCE(threads.project_id,assignment.value)";
 
-fn speeds(tiers: &Value) -> Vec<Value> {
-    let mut speeds = vec![json!({"id":"default","name":"标准","description":"标准速度与用量"})];
-    speeds.extend(tiers.as_array().into_iter().flatten().filter_map(|tier| {
-        let id = tier["id"].as_str().filter(|id| *id != "default")?;
-        Some(json!({"id":id,"name":tier["name"].as_str().unwrap_or(id),
-            "description":tier["description"].as_str().unwrap_or("")}))
-    }));
-    speeds
-}
-
-pub(crate) fn live_models(data: &[Value]) -> Result<Value> {
-    let mut ids = HashSet::new();
-    let mut models = Vec::new();
-    for model in data.iter().filter(|model| model["hidden"] != true) {
-        let id = model["model"]
-            .as_str()
-            .or_else(|| model["id"].as_str())
-            .filter(|id| !id.is_empty() && id.len() <= 256)
-            .context("Codex 模型名称无效")?;
-        ensure!(ids.insert(id), "Codex 模型目录存在重复项");
-        let efforts: Vec<_> = model["supportedReasoningEfforts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|level| level["reasoningEffort"].as_str())
-            .collect();
-        models.push(
-            json!({"id":id,"name":model["displayName"].as_str().unwrap_or(id),
-            "efforts":efforts,"defaultEffort":model["defaultReasoningEffort"],
-            "speeds":speeds(&model["serviceTiers"])}),
-        );
-    }
-    Ok(json!({"models":models,"fetchedAt":null,"source":"desktop-app-server"}))
-}
-
-fn cached_models(data: &Value, filename: &str) -> Value {
-    let models: Vec<_> = data["models"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|model| model["visibility"] == "list")
-        .filter_map(|model| {
-            let id = model["slug"].as_str()?;
-            let efforts: Vec<_> = model["supported_reasoning_levels"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|level| level["effort"].as_str())
-                .collect();
-            Some(
-                json!({"id":id,"name":model["display_name"].as_str().unwrap_or(id),
-                "efforts":efforts,"defaultEffort":model["default_reasoning_level"],
-                "speeds":speeds(&model["service_tiers"])}),
-            )
-        })
-        .collect();
-    json!({"models":models,"fetchedAt":data["fetched_at"],
-        "source":if filename == "models_cache.json" {"codex-cache"} else {"desktop-cache"}})
-}
-
 #[derive(Clone)]
 pub struct History {
     home: PathBuf,
     host_key: String,
-    queued: Arc<Mutex<Option<QueueFile>>>,
-    global_cache: Arc<Mutex<Option<GlobalStateFile>>>,
+    global_cache: Arc<Mutex<Option<global_state::LegacyState>>>,
     db_cache: Arc<Mutex<Option<CachedDatabase>>>,
     rollouts: crate::history_media::Rollouts,
     replies: crate::reply_history::ReplyHistory,
@@ -100,12 +43,6 @@ struct CachedDatabase {
 }
 
 const DB_CACHE_TTL: Duration = Duration::from_secs(10);
-
-struct GlobalStateFile {
-    modified: SystemTime,
-    length: u64,
-    value: Arc<Value>,
-}
 
 #[cfg(feature = "official-plugins")]
 pub(crate) struct LiveThreadState {
@@ -131,12 +68,6 @@ struct Thread {
 struct Cursor {
     time: i64,
     id: String,
-}
-
-struct QueueFile {
-    modified: SystemTime,
-    length: u64,
-    rows: Value,
 }
 
 struct ProjectIndex {
@@ -239,7 +170,6 @@ impl History {
         let history = Self {
             home: home.canonicalize()?,
             host_key: format!("local:{}", std::path::absolute(home)?.display()),
-            queued: Default::default(),
             global_cache: Default::default(),
             db_cache: Default::default(),
             rollouts: Default::default(),
@@ -367,106 +297,6 @@ impl History {
         crate::tools_catalog::Catalog::scan(&self.home, Path::new(&cwd), disabled)
     }
 
-    fn global_state(&self) -> Result<Arc<Value>> {
-        let path = self.home.join(".codex-global-state.json");
-        let info = match path.metadata() {
-            Ok(info) => info,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                *self.global_cache.lock().expect("global state mutex poisoned") = None;
-                return Ok(Arc::new(Value::Null));
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let modified = info.modified()?;
-        let length = info.len();
-        {
-            let cached = self.global_cache.lock().expect("global state mutex poisoned");
-            if let Some(entry) = cached.as_ref()
-                && entry.modified == modified
-                && entry.length == length
-            {
-                return Ok(entry.value.clone());
-            }
-        }
-        let bytes = fs::read(&path)?;
-        let value: Arc<Value> = Arc::new(serde_json::from_slice(&bytes)?);
-        *self.global_cache.lock().expect("global state mutex poisoned") = Some(GlobalStateFile {
-            modified,
-            length,
-            value: value.clone(),
-        });
-        Ok(value)
-    }
-
-    pub fn native_queue(&self, thread: Uuid) -> Result<Vec<Value>> {
-        let path = self.home.join(".codex-global-state.json");
-        let info = path.metadata()?;
-        let modified = info.modified()?;
-        ensure!(info.len() <= 32 * 1024 * 1024, "桌面队列文件过大");
-        let mut cached = self.queued.lock().expect("queue mutex poisoned");
-        if cached
-            .as_ref()
-            .is_none_or(|old| old.modified != modified || old.length != info.len())
-        {
-            let mut file = File::open(path)?;
-            let mut data = Vec::with_capacity(info.len() as usize);
-            (&mut file)
-                .take(32 * 1024 * 1024 + 1)
-                .read_to_end(&mut data)?;
-            ensure!(data.len() <= 32 * 1024 * 1024, "桌面队列文件过大");
-            let mut value: Value = serde_json::from_slice(&data)?;
-            let rows = value["queued-follow-ups"].take();
-            ensure!(rows.is_object(), "此桌面版本未提供原生队列");
-            *cached = Some(QueueFile {
-                modified,
-                length: info.len(),
-                rows,
-            });
-        }
-        let value = &cached.as_ref().unwrap().rows[&thread.to_string()];
-        if value.is_null() {
-            Ok(Vec::new())
-        } else {
-            value.as_array().cloned().context("桌面队列格式无效")
-        }
-    }
-
-    pub fn project_aliases(&self) -> Result<Value> {
-        let state = self.global_state()?;
-        Ok(state["app-server-project-id-by-legacy-project-id-by-host"][&self.host_key].clone())
-    }
-
-    fn model_cache(&self, name: &str) -> Result<Option<Value>> {
-        let file = match File::open(self.home.join(name)) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        let mut bytes = Vec::new();
-        file.take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= 8 * 1024 * 1024, "Codex 模型缓存过大");
-        let data: Value = serde_json::from_slice(&bytes)?;
-        ensure!(data["models"].is_array(), "Codex 模型缓存格式无效");
-        Ok(Some(cached_models(&data, name)))
-    }
-
-    pub(crate) fn desktop_models(&self) -> Result<Option<Value>> {
-        // The Desktop and CLI use different catalogs even for the same login.
-        self.model_cache("models_cache.codex_work_desktop.json")
-    }
-
-    pub fn models(&self) -> Result<Value> {
-        let desktop = match self.desktop_models() {
-            Ok(Some(catalog)) => return Ok(catalog),
-            other => other,
-        };
-        if let Some(catalog) = self.model_cache("models_cache.json")? {
-            return Ok(catalog);
-        }
-        desktop?;
-        Ok(json!({"models":[],"fetchedAt":null,"source":"unavailable"}))
-    }
-
     pub fn rpc(&self, method: &str, params: &Value, query: &Value) -> Result<Option<Value>> {
         match method {
             "models.list" => self.models().map(Some),
@@ -561,7 +391,7 @@ impl History {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut order: Vec<_> = native.iter().map(|(id, _)| id.clone()).collect();
         let mut names: HashMap<_, _> = native.into_iter().collect();
-        let state = self.global_state()?;
+        let state = self.project_state()?;
         let aliases = &state["app-server-project-id-by-legacy-project-id-by-host"][&self.host_key];
         let canonical = |id: &str| aliases[id].as_str().unwrap_or(id).to_owned();
         if let Some(legacy) = state["local-projects"].as_object() {
@@ -589,7 +419,9 @@ impl History {
             .flatten()
             .filter_map(|(thread, assignment)| {
                 let id = canonical(assignment["projectId"].as_str()?);
+                let host = &state["thread-project-membership-host-ids"][thread];
                 (!projectless.contains(thread.as_str())
+                    && (host.is_null() || host == "local" || host == self.host_key.as_str())
                     && assignment["projectKind"] == "local"
                     && names.contains_key(&id))
                 .then_some((thread, id))
@@ -1102,75 +934,6 @@ mod tests {
         record["payload"]["internal_chat_message_metadata_passthrough"]["content_item_kinds"] =
             json!(["goal.internal_context", "plain_text"]);
         assert_eq!(rollout(record).unwrap()["text"], quoted);
-    }
-
-    #[test]
-    fn model_cache_prefers_desktop_surface_and_reloads_without_restarting() -> Result<()> {
-        let home = tempfile::tempdir()?;
-        let history = History {
-            home: home.path().to_owned(),
-            host_key: "fixture".into(),
-            queued: Default::default(),
-            global_cache: Default::default(),
-            db_cache: Default::default(),
-            rollouts: Default::default(),
-            replies: Default::default(),
-        };
-        let write = |name: &str, slug: &str, seconds: u64| -> Result<()> {
-            let path = home.path().join(name);
-            fs::write(&path, json!({"identity":"same-login","models":[
-                {"slug":slug,"visibility":"list","supported_reasoning_levels":[{"effort":"new-effort"}]},
-                {"slug":"hidden","visibility":"hide"},
-            ]}).to_string())?;
-            File::options().write(true).open(&path)?.set_times(
-                std::fs::FileTimes::new()
-                    .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)),
-            )?;
-            Ok(())
-        };
-        let desktop = "models_cache.codex_work_desktop.json";
-        write(desktop, "desktop-model", 100)?;
-        write("models_cache.json", "newer-generic-model", 200)?;
-        let current = history.models()?;
-        assert_eq!(current["source"], "desktop-cache");
-        assert_eq!(current["models"].as_array().unwrap().len(), 1);
-        assert_eq!(current["models"][0]["id"], "desktop-model");
-        assert_eq!(current["models"][0]["efforts"][0], "new-effort");
-        write(desktop, "updated-desktop-model", 300)?;
-        assert_eq!(
-            history.models()?["models"][0]["id"],
-            "updated-desktop-model"
-        );
-        // An explicitly empty desktop directory must not borrow the CLI's options.
-        fs::write(home.path().join(desktop), r#"{"models":[]}"#)?;
-        assert!(history.models()?["models"].as_array().unwrap().is_empty());
-        fs::write(home.path().join(desktop), "{incomplete cache")?;
-        assert_eq!(history.models()?["models"][0]["id"], "newer-generic-model");
-        fs::remove_file(home.path().join(desktop))?;
-        assert_eq!(history.models()?["models"][0]["id"], "newer-generic-model");
-        Ok(())
-    }
-
-    #[test]
-    fn live_model_catalog_keeps_native_options_and_never_invents_models() -> Result<()> {
-        let catalog = live_models(&[
-            json!({
-                "id":"native-alias","model":"future-native-model","displayName":"Native supplied label",
-                "hidden":false,"supportedReasoningEfforts":[{"reasoningEffort":"future-effort"}],
-                "defaultReasoningEffort":"future-effort", "serviceTiers":[
-                    {"id":"future-tier","name":"Native speed","description":"Native speed description"}
-                ],
-            }),
-            json!({"model":"hidden","hidden":true}),
-        ])?;
-        assert_eq!(catalog["source"], "desktop-app-server");
-        assert_eq!(catalog["models"].as_array().unwrap().len(), 1);
-        assert_eq!(catalog["models"][0]["id"], "future-native-model");
-        assert_eq!(catalog["models"][0]["efforts"][0], "future-effort");
-        assert_eq!(catalog["models"][0]["speeds"][1]["id"], "future-tier");
-        assert!(live_models(&[])?["models"].as_array().unwrap().is_empty());
-        assert!(live_models(&[json!({"model":"same"}), json!({"model":"same"})]).is_err());
-        Ok(())
     }
 
     #[test]

@@ -24,7 +24,15 @@ const effortNames: Record<string, string> = {
   xhigh: '更高',
   max: '最高',
   ultra: '极高',
+  persistent: '持续推理',
 };
+function normalizedModelName(value: string) {
+  return value.toLowerCase().replace(/[\s_-]+/g, '');
+}
+export function matchesModelQuery(model: ModelChoice, query: string) {
+  const term = normalizedModelName(query);
+  return normalizedModelName(model.name).includes(term) || normalizedModelName(model.id).includes(term);
+}
 export function modelLabel(name: string | null) {
   if (name?.startsWith('[')) {
     try {
@@ -215,7 +223,7 @@ export const ModelSettings = tsxComponent(function ModelSettings(initialProps: {
               </label>
               <div role="radiogroup" aria-label="模型">
                 {models
-                  .filter((m) => `${m.name} ${m.id}`.toLowerCase().includes(query.toLowerCase()))
+                  .filter((m) => matchesModelQuery(m, query))
                   .map((m) => (
                     <button
                       key={m.id}

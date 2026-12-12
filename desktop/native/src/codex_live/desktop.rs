@@ -77,13 +77,8 @@ impl Desktop {
     }
 
     pub(crate) async fn models(&self) -> Result<Value> {
-        let history = self.history.clone();
-        // A successful CLI child can return a valid but different product catalog.
-        if let Ok(Some(catalog)) =
-            tokio::task::spawn_blocking(move || history.desktop_models()).await?
-        {
-            return Ok(catalog);
-        }
+        // Desktop can leave a readable catalog behind after it stops updating that file.
+        // A successful live result (including an empty one) is authoritative.
         if let Ok(catalog) = self.reply_fork.models(self.history.home()).await {
             return Ok(catalog);
         }

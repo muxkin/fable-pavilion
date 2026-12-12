@@ -671,7 +671,7 @@ button {
 .effort-options button {
   min-width: 44px;
   min-height: 44px;
-  flex: 1;
+  flex: 1 0 auto;
   padding: 8px;
   border-radius: 10px;
   font-size: 14px;

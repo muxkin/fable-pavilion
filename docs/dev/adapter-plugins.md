@@ -126,6 +126,10 @@ agent-space-native --adapter result <REQUEST_ID>
 - 否则在默认桌面模式下，从工作台新建会话或向桌面未占用的会话（`notLoaded`）发送消息时，插件按需拉起同版本内置 `codex app-server --listen stdio://` 子进程，通过 `thread/resume`、`turn/start`、`turn/steer`、`turn/interrupt` 和 `thread/settings/update` 提供实时流式输出与完整双向命令/文件/权限/提问/表单审批；回合结束并空闲片刻后自动退出子进程释放 `thread-writer-locks`，避免与 Codex 桌面争用写锁。
 - 若目标会话正由 Codex 桌面私有进程占用（返回写锁冲突或处于已加载活跃态），插件回退至桌面工具 `read_thread`（叠加当前活跃回合的实时增量条目）和 `send_message_to_thread`，并以自适应轮询与增量 rollout 扫描保持同步；历史会话通过 `canResumeForSend` 声明可供发送，运行中追加沿用 `turn.steer` 并在提交前复核会话标识、目标回合和待处理交互。工作台沿用稳定请求 ID 记录操作结果。
 
+Codex 原生插件通过当前实例的 App Server `model/list` 获取模型、推理强度和速度选项。模型选择、新建会话和修改设置使用相同的目录规则。成功返回的空目录也有效。仅在接口不可用、读取失败或只读模式下，依次尝试桌面专用缓存和通用缓存。新模型及推理选项随实例更新，无需配置模型白名单。
+
+项目列表、项目计数和会话搜索优先使用历史索引中的项目 ID。缺少 ID 时，插件按当前主机的显式分配和项目别名解析归属，保留明确标为未分类的会话，不按工作目录推断。插件以只读方式从 `.codex-global-state.sqlite` 的全局设置中读取项目关联和桌面跟随连接的队列快照。仅在该数据库不存在时读取旧版 `.codex-global-state.json`。数据库读取失败或队列格式无效时，插件不会用旧快照覆盖当前队列。
+
 工作台通过状态和会话快照中的 `modelSettingControls.planMode` 与 `modelSettingControls.serviceTier` 判断能否切换计划模式或服务档位。会话快照优先。Codex 实时 App Server 和桌面 follower 可以提供这两项，轮询接口仅支持模型与推理强度。旧版 App Server 仅支持恢复会话时，插件会核对模型设置回执，并关闭该会话的计划模式切换。
 
 ### Codex 长期目标
