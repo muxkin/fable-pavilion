@@ -505,10 +505,22 @@ impl Local {
             }
             return desktop.goals.change(thread, change).await;
         }
-        let sending = matches!(action, Action::FirstSend { .. } | Action::Send { .. });
+        // Desktop owns follower turns. It can acknowledge a normal send before
+        // publishing any snapshot, so let the operation journal track that turn.
+        // Require proof of input for first sends and App Server turns, including
+        // when the transport changes or disconnects during the request.
+        let follower = || {
+            let view = live.view.borrow();
+            let view = view.as_ref()?;
+            (!view.app_tools && !view.app_server && view.is_open()).then_some(view.epoch)
+        };
+        let first = matches!(action, Action::FirstSend { .. });
+        let sending = first || matches!(action, Action::Send { .. });
+        let before = follower();
         let outcome = live.execute(action, request).await;
         if sending
             && let Outcome::Accepted(turn) = &outcome
+            && (first || before.is_none() || before != follower())
             && !self
                 .history
                 .confirm_user_input(thread, turn, live.view.clone())
