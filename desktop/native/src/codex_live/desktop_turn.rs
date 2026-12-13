@@ -1,4 +1,4 @@
-use super::projection::project;
+use super::projection::project_with_history;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -27,65 +27,185 @@ pub(super) fn merge_live_turn(id: Uuid, epoch: Uuid, live_turn: &Value, messages
         "turns": [normalized],
         "requests": [],
     });
-    let projected = project(id, &synthetic, 1, epoch);
-    if projected.messages.is_empty() {
+    let projected = project_with_history(id, &synthetic, 1, epoch, messages);
+    reconcile(messages, projected.messages);
+}
+
+fn timing(row: &Value) -> bool {
+    row["codex"]["kind"] == "turn-timing"
+}
+
+fn same_item(saved: &Value, live: &Value) -> bool {
+    if saved["role"] != live["role"] || saved["codex"]["kind"] != live["codex"]["kind"] {
+        return false;
+    }
+    if saved["codex"]["kind"] == "subagent" && saved["codex"]["state"] != live["codex"]["state"] {
+        return false;
+    }
+    if let Some(native) = live["nativeItemId"].as_str().filter(|id| !id.is_empty()) {
+        return saved["nativeItemId"] == native;
+    }
+    // Synthetic rows (e.g. a pending opening input) may already be in a replayed view.
+    saved["nativeItemId"].is_null()
+        && saved["id"].as_str().and_then(|id| id.strip_prefix("live:")) == live["id"].as_str()
+}
+
+fn alias(saved: &Value, live: &Value) -> bool {
+    if saved["turnId"] != live["turnId"]
+        || saved["role"] != live["role"]
+        || !saved["codex"].is_null()
+        || !live["codex"].is_null()
+        || saved["text"] != live["text"]
+        || saved["attachments"] != live["attachments"]
+        || (!saved["phase"].is_null()
+            && !live["phase"].is_null()
+            && saved["phase"] != live["phase"])
+    {
+        return false;
+    }
+    if saved["nativeItemId"].is_null()
+        && saved["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("rollout-"))
+    {
+        return saved["text"].as_str().is_some_and(|s| !s.is_empty());
+    }
+    if live["role"] != "user" {
+        return false;
+    }
+    // Provider user messages and Desktop user items can use different ID namespaces.
+    let provider_echo = saved["nativeItemId"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("msg_"))
+        && live["nativeItemId"]
+            .as_str()
+            .is_some_and(|id| Uuid::parse_str(id).is_ok());
+    let opening = live["nativeItemId"].is_null()
+        && live["id"].as_str().is_some_and(|id| id.ends_with(":input"));
+    provider_echo || opening
+}
+
+// Both inputs are bounded pages (100 saved and 96 live). Reserve exact identities before
+// matching older formats. A saved row can account for at most one live occurrence.
+fn match_items(saved: &[Value], live: &[Value]) -> Vec<Option<usize>> {
+    let mut used = vec![false; saved.len()];
+    let mut pairs = vec![None; live.len()];
+    for (index, row) in live.iter().enumerate() {
+        if let Some(pos) = (0..saved.len()).find(|&pos| !used[pos] && same_item(&saved[pos], row)) {
+            used[pos] = true;
+            pairs[index] = Some(pos);
+        }
+    }
+    // Aliases may only match in the gap between their surrounding known items.
+    let mut lower = 0;
+    for index in 0..live.len() {
+        if let Some(pos) = pairs[index] {
+            lower = lower.max(pos + 1);
+            continue;
+        }
+        let upper = pairs[index + 1..]
+            .iter()
+            .flatten()
+            .next()
+            .copied()
+            .unwrap_or(saved.len());
+        if let Some(pos) =
+            (lower..upper).find(|&pos| !used[pos] && alias(&saved[pos], &live[index]))
+        {
+            pairs[index] = Some(pos);
+            used[pos] = true;
+            lower = pos + 1;
+        }
+    }
+    pairs
+}
+
+fn refresh(saved: &mut Value, live: &Value) {
+    // The saved ID is a byte offset used for full text, attachments and tool details.
+    // A stale snapshot must not shorten a reply or regress a completed activity.
+    if saved["role"] == "assistant"
+        && saved["truncated"] != true
+        && let (Some(old), Some(new)) = (saved["text"].as_str(), live["text"].as_str())
+        && new.len() > old.len()
+        && new.starts_with(old)
+    {
+        saved["text"] = live["text"].clone();
+    }
+    if saved["codex"]["state"] == "running" && live["codex"]["state"].is_string() {
+        saved["codex"] = live["codex"].clone();
+        saved["text"] = live["text"].clone();
+    }
+    for field in ["clientMessageId", "toolActions", "phase"] {
+        if saved[field].is_null() && !live[field].is_null() {
+            saved[field] = live[field].clone();
+        }
+    }
+}
+
+fn live_row(mut row: Value) -> Value {
+    if let Some(raw_id) = row["id"].as_str() {
+        row["id"] = json!(format!("live:{raw_id}"));
+    }
+    row
+}
+
+fn reconcile(messages: &mut Vec<Value>, mut live: Vec<Value>) {
+    let Some(turn) = live
+        .first()
+        .and_then(|row| row["turnId"].as_str())
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    // A steer does not start a turn. Include the whole current turn, even on a page
+    // without any user input. Never reopen a turn already closed by the rollout.
+    if messages
+        .iter()
+        .any(|m| m["turnId"] == turn && timing(m) && m["codex"]["state"] == "completed")
+    {
         return;
     }
-    // Find the boundary of the latest user turn in rollout messages to avoid duplicating
-    // messages that rollout has already persisted for this turn.
-    let tail_start = messages
+    let start = messages
         .iter()
-        .rposition(|m| m["role"] == "user")
-        .unwrap_or(messages.len());
-    for mut live_msg in projected.messages {
-        let role = live_msg["role"].as_str().unwrap_or_default();
-        let text = live_msg["text"].as_str().unwrap_or_default();
-        let summary = live_msg["activity"]["summary"].as_str();
-        // Identical follow-ups in different turns are separate messages.
-        let same_turn = |m: &Value| {
-            m["turnId"].is_null()
-                || live_msg["turnId"].is_null()
-                || m["turnId"] == live_msg["turnId"]
-        };
-        if role == "user" {
-            let already = messages[tail_start..].iter().any(|m| {
-                same_turn(m)
-                    && m["role"] == "user"
-                    && m["text"].as_str().unwrap_or_default() == text
-                    && m["attachments"] == live_msg["attachments"]
-            });
-            if already {
-                continue;
+        .rposition(|m| m["turnId"].as_str().is_some_and(|id| id != turn))
+        .map_or(0, |i| i + 1);
+    let clock = live.iter().position(timing).map(|i| live.remove(i));
+    let mut saved = messages.split_off(start);
+    let pairs = match_items(&saved, &live);
+
+    // Keep persisted events in file order, including rollout-only input and media.
+    // Place each new run before its next shared item. Parallel tools can finish
+    // out of order, so never move the insertion point backwards.
+    for (item, pair) in live.iter().zip(&pairs) {
+        if let Some(pos) = pair {
+            refresh(&mut saved[*pos], item);
+        }
+    }
+    let mut cursor = 0;
+    let mut pending = Vec::new();
+    for (item, pair) in live.into_iter().zip(pairs) {
+        if let Some(pos) = pair {
+            if pos >= cursor {
+                messages.extend(saved[cursor..pos].iter_mut().map(Value::take));
+                messages.append(&mut pending);
+                messages.push(saved[pos].take());
+                cursor = pos + 1;
             }
         } else {
-            let duplicate = messages[tail_start..].iter().any(|m| {
-                same_turn(m)
-                    && m["role"] == role
-                    && ((!text.is_empty() && m["text"].as_str() == Some(text))
-                        || (summary.is_some() && m["activity"]["summary"].as_str() == summary))
-            });
-            if duplicate {
-                continue;
-            }
-            if role == "assistant"
-                && !text.is_empty()
-                && let Some(last) = messages.last_mut()
-                && same_turn(last)
-                && last["role"] == "assistant"
-                && last["activity"].is_null()
-                && live_msg["activity"].is_null()
-                && let Some(prev) = last["text"].as_str()
-                && text.starts_with(prev)
-                && text.len() > prev.len()
-            {
-                last["text"] = json!(text);
-                continue;
-            }
+            pending.push(live_row(item));
         }
-        if let Some(raw_id) = live_msg["id"].as_str() {
-            live_msg["id"] = json!(format!("live:{raw_id}"));
-        }
-        messages.push(live_msg);
+    }
+    messages.extend(saved.into_iter().skip(cursor));
+    messages.append(&mut pending);
+
+    if let Some(clock) = clock
+        && !messages[start..].iter().any(timing)
+    {
+        let pos = messages[start..]
+            .iter()
+            .position(|m| m["turnId"] == turn && m["role"] != "user")
+            .map_or(messages.len(), |i| start + i);
+        messages.insert(pos, live_row(clock));
     }
 }
 
@@ -107,3 +227,7 @@ mod tests {
         assert_eq!(messages[1]["turnId"], "second");
     }
 }
+
+#[cfg(test)]
+#[path = "desktop_turn_tests.rs"]
+mod replay;

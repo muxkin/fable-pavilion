@@ -87,7 +87,6 @@ pub(crate) struct Local {
     desktop: Option<Desktop>,
     voice: Option<Voice>,
     ipc_online: Arc<AtomicBool>,
-    app_server_online: Arc<AtomicBool>,
     refreshing: Arc<AtomicBool>,
     refreshed_once: Arc<AtomicBool>,
     last_ipc_miss: Arc<Mutex<Option<Instant>>>,
@@ -120,7 +119,6 @@ impl Local {
             desktop,
             voice,
             ipc_online: Arc::new(AtomicBool::new(false)),
-            app_server_online: Arc::new(AtomicBool::new(false)),
             refreshing: Arc::new(AtomicBool::new(false)),
             refreshed_once: Arc::new(AtomicBool::new(false)),
             last_ipc_miss: Arc::new(Mutex::new(None)),
@@ -134,7 +132,6 @@ impl Local {
             .map(|desktop| desktop.tools.catalog())
             .unwrap_or_default();
         let ipc_online = self.ipc_online.load(Ordering::Relaxed);
-        let app_server_online = self.app_server_online.load(Ordering::Relaxed);
         let bundled_app_server = self
             .desktop
             .as_ref()
@@ -147,10 +144,7 @@ impl Local {
             open: catalog.has(Tool::Open),
             create: catalog.can_create(),
             create_attachments: catalog.can_create(),
-            create_tools: catalog.can_create()
-                && catalog.has(Tool::Open)
-                && (ipc_online || app_server_online || bundled_app_server)
-                && bundled_app_server,
+            create_tools: catalog.can_create() && catalog.has(Tool::Open) && bundled_app_server,
             bundled_app_server,
             rename: catalog.has(Tool::Rename),
             fork: catalog.has(Tool::Fork),
@@ -189,20 +183,11 @@ impl Local {
         // Periodic refreshes run in the background so slow probes never block
         // live `codex/view` or `codex/execute` calls on the single stdio pipe.
         if !self.refreshing.swap(true, Ordering::AcqRel) {
-            let home = self.history.home().to_owned();
             let ipc_online = self.ipc_online.clone();
-            let app_server_online = self.app_server_online.clone();
             let refreshing = self.refreshing.clone();
             let last_ipc_miss = self.last_ipc_miss.clone();
             tokio::spawn(async move {
-                run_probes(
-                    &desktop,
-                    &home,
-                    &ipc_online,
-                    &app_server_online,
-                    &last_ipc_miss,
-                )
-                .await;
+                run_probes(&desktop, &ipc_online, &last_ipc_miss).await;
                 refreshing.store(false, Ordering::Release);
             });
         }
@@ -213,14 +198,7 @@ impl Local {
         if self.refreshing.swap(true, Ordering::AcqRel) {
             return;
         }
-        run_probes(
-            &desktop,
-            self.history.home(),
-            &self.ipc_online,
-            &self.app_server_online,
-            &self.last_ipc_miss,
-        )
-        .await;
+        run_probes(&desktop, &self.ipc_online, &self.last_ipc_miss).await;
         self.refreshing.store(false, Ordering::Release);
     }
 
@@ -382,6 +360,13 @@ impl Local {
                 Ok(Some(value))
             }
             _ => {
+                if matches!(
+                    method,
+                    "projects.list" | "threads.list" | "thread.read" | "history.read"
+                ) && let Some(desktop) = &self.desktop
+                {
+                    self.history.refresh_sidebar(&desktop.tools).await;
+                }
                 let history = self.history.clone();
                 let method = method.to_owned();
                 let params = params.clone();
@@ -476,9 +461,13 @@ impl Local {
         let Some(desktop) = &self.desktop else {
             return Outcome::Rejected("尚未连接 Codex".into());
         };
-        change
+        let result = change
             .execute(desktop.clone(), self.history.clone(), thread, live, request)
-            .await
+            .await;
+        if matches!(result, Outcome::Completed(Some(_))) {
+            self.history.invalidate_sidebar();
+        }
+        result
     }
 
     pub(crate) async fn execute(
@@ -535,12 +524,9 @@ impl Local {
 #[cfg(feature = "official-plugins")]
 async fn run_probes(
     desktop: &Desktop,
-    home: &std::path::Path,
     ipc_online: &AtomicBool,
-    app_server_online: &AtomicBool,
     last_ipc_miss: &Mutex<Option<Instant>>,
 ) {
-    let app_server = crate::codex_goal::AppServer::available(home);
     let skip_ipc = last_ipc_miss
         .lock()
         .expect("ipc miss mutex poisoned")
@@ -561,7 +547,6 @@ async fn run_probes(
         desktop.reply_fork.probe()
     );
     ipc_online.store(ipc, Ordering::Relaxed);
-    app_server_online.store(app_server, Ordering::Relaxed);
 }
 
 #[cfg(feature = "official-plugins")]

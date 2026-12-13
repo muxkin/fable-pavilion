@@ -154,3 +154,33 @@ it('keeps verified saved reply boundary and operations when an overlapping live 
   ]);
   expect(mergeCodexHistory(history, [{ ...live[0], phase: 'commentary' }, live[1]])[0].turnBoundary).toBeUndefined();
 });
+
+describe('Codex paged turn replay', () => {
+  const turnId = 'active';
+  const saved = message('rollout-1', 'user', 'Again', { turnId, nativeItemId: 'msg_first' });
+  const reply = message('rollout-2', 'assistant', 'Ready', { turnId, nativeItemId: 'a' });
+  const steer = message('live:steer', 'user', 'Again', {
+    turnId, nativeItemId: '801f878c-c276-43b6-8086-71a72ef76dc8',
+  });
+
+  it('does not consume a later identical steer when the first input is outside the live page', () => {
+    expect(mergeCodexHistory([saved, reply], [reply, steer])).toEqual([saved, reply, steer]);
+    expect(mergeCodexHistory([reply, saved], [steer, reply])).toEqual([steer, reply, saved]);
+  });
+
+  it('keeps one clock and one compaction when a saved page overlaps a stale live snapshot', () => {
+    const timing = message('active:timing', 'tool', 'Time', {
+      turnId, codex: { kind: 'turn-timing', state: 'completed', durationMs: 500 },
+    });
+    const running = message('live:active:timing', 'tool', 'Working', {
+      turnId, codex: { kind: 'turn-timing', state: 'running', startedAt: 1000 },
+    });
+    const done = message('comp', 'tool', 'Done', {
+      turnId, nativeItemId: 'comp', codex: { kind: 'compaction', state: 'completed' },
+    });
+    const busy = message('live:comp', 'tool', 'Busy', {
+      turnId, nativeItemId: 'comp', codex: { kind: 'compaction', state: 'running' },
+    });
+    expect(mergeCodexHistory([reply, done, timing], [running, reply, busy])).toEqual([timing, reply, done]);
+  });
+});

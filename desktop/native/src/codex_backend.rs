@@ -308,10 +308,6 @@ impl Backend {
         self.available().create_tools
     }
 
-    pub(crate) fn prefers_bundled_first_turn(&self) -> bool {
-        let available = self.available();
-        !available.ipc_online && available.bundled_app_server && available.create_tools
-    }
     pub(crate) fn configured(&self) -> bool {
         self.inner.is_some()
     }

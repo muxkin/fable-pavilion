@@ -947,13 +947,11 @@ impl DeviceSession {
         }
         let (request, mut change, draft) =
             serde_json::from_value::<conversations::Request>(body)?.parse(method)?;
-        if change.first_turn().is_some() {
+        if change.separate_first_turn() {
             ensure!(
                 connector.has_creation_tools(),
                 "此 Codex 实例不支持新会话工具"
             );
-        } else if connector.prefers_bundled_first_turn() {
-            change.enable_bundled_first_turn();
         }
         let (thread, live) = if method == "thread.create" && call["params"]["id"] == "new" {
             ("new".to_owned(), None)
@@ -992,6 +990,7 @@ impl DeviceSession {
             let db = self.db.clone();
             let connector = connector.clone();
             let backend = backend.to_owned();
+            change.prepare_images(connector.has_creation_tools());
             let first = change.first_turn();
             let activity = self.activity.clone();
             tokio::spawn(async move {

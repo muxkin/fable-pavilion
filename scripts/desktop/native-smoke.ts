@@ -680,6 +680,14 @@ try {
     const rollout = historyFixture({ codexHome: modernHome } as Parameters<typeof historyFixture>[0]);
     const otherRollout = join(modernHome, 'sessions', `rollout-${MODERN_CODEX.otherThreadId}.jsonl`);
     await writeFile(otherRollout, '');
+    await writeFile(
+      join(modernHome, '.codex-global-state.json'),
+      JSON.stringify({
+        'app-server-project-id-by-legacy-project-id-by-host': {
+          ['local:' + modernHome]: { 'desktop-id': 'native-id' },
+        },
+      }),
+    );
     const db = new DatabaseSync(join(modernHome, 'state_5.sqlite'));
     try {
       db.prepare('UPDATE threads SET title = ?, cwd = ? WHERE id = ?').run(MODERN_CODEX.title, directory, THREAD);
@@ -687,6 +695,8 @@ try {
         INSERT INTO threads (id, title, cwd, updated_at_ms, archived, thread_source, rollout_path)
         VALUES (?, ?, ?, 100, 0, 'user', ?)
       `).run(MODERN_CODEX.otherThreadId, '第二个新版 Codex 测试会话', directory, otherRollout);
+      db.exec("INSERT INTO projects VALUES ('native-id','Local label',0)");
+      db.prepare('UPDATE threads SET project_id=? WHERE id=?').run('native-id', MODERN_CODEX.otherThreadId);
     } finally {
       db.close();
     }

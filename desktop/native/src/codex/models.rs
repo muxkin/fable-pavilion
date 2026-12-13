@@ -111,6 +111,7 @@ mod tests {
             home: home.path().to_owned(),
             host_key: "fixture".into(),
             global_cache: Default::default(),
+            sidebar: Default::default(),
             db_cache: Default::default(),
             rollouts: Default::default(),
             replies: Default::default(),

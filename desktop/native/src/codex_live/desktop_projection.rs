@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "desktop_inputs.rs"]
+mod inputs;
+
 pub(super) fn compatible_state(id: Uuid, state: &Value) -> bool {
     let runtime = &state["threadRuntimeStatus"];
     let requests = &state["requests"];
@@ -213,7 +216,17 @@ fn turn_history(state: &Value) -> &Value {
 
 pub(super) const MAX_ROWS: usize = 96;
 
-pub(super) fn project<'a>(id: Uuid, state: &'a Value, revision: u64, epoch: Uuid) -> View {
+pub(super) fn project(id: Uuid, state: &Value, revision: u64, epoch: Uuid) -> View {
+    project_with_history(id, state, revision, epoch, &[])
+}
+
+pub(super) fn project_with_history<'a>(
+    id: Uuid,
+    state: &'a Value,
+    revision: u64,
+    epoch: Uuid,
+    saved: &[Value],
+) -> View {
     use std::{borrow::Cow, collections::VecDeque};
 
     // Hold metadata and references until a row is known to be visible. An evicted
@@ -401,49 +414,26 @@ pub(super) fn project<'a>(id: Uuid, state: &'a Value, revision: u64, epoch: Uuid
                 }
                 retain(&mut rows, &mut sequence, row)
             };
-            let has_user_message = items.iter().any(|item| {
-                if item["type"] != "userMessage" {
-                    return false;
-                }
+            let params = &turn["params"];
+            let inputs = inputs::TurnInputs::new(id, turn_id, params, saved);
+            let opening = inputs.opening(&items, |item| {
                 let (present, internal) = Text::User(user_message_input(item), item).properties();
                 !internal && (present || !history_media::media(item).is_empty())
             });
-            if !has_user_message {
-                let params = &turn["params"];
+            if opening.is_none() {
                 let input = &params["input"];
                 let mut content = Text::User(input, params);
-                let mut native_id = None;
-                let trigger = &params["turnTrigger"];
-                let app_continuation = matches!(
-                    trigger.as_str(),
-                    Some("app_tool_create_thread" | "app_tool_send_message")
-                );
                 let (present, internal) = content.properties();
-                if (!present || internal) && (trigger.is_null() || app_continuation) {
-                    let thread = id.to_string();
-                    let delegated = items
-                        .iter()
-                        .filter(|item| item["type"] == "functionCallOutput")
-                        .find_map(|item| {
-                            delegated_input(item, &thread).map(|text| (text, item["id"].as_str()))
-                        })
-                        .or_else(|| {
-                            app_continuation
-                                .then(|| {
-                                    delegated_input(&params["toolOutput"], &thread).map(|text| (text, None))
-                                })
-                                .flatten()
-                        });
-                    if let Some((input, item_id)) = delegated {
-                        content = Text::Owned(input);
-                        native_id = item_id;
-                    }
+                if (!present || internal)
+                    && let Some(text) = inputs.provisional()
+                {
+                    content = Text::Owned(text);
                 }
                 let (present, internal) = content.properties();
                 if !internal && (present || !history_media::media(input).is_empty()) {
                     push(Row {
                         message: json!({"id":format!("{turn_id}:input"),"role":"user","turnId":turn_id,
-                            "clientMessageId":request,"nativeItemId":native_id}),
+                            "clientMessageId":request,"nativeItemId":null}),
                         text: Some(content),
                         media: Some(input),
                         activity: None,
@@ -459,6 +449,26 @@ pub(super) fn project<'a>(id: Uuid, state: &'a Value, revision: u64, epoch: Uuid
                 ) {
                     event["nativeItemId"] = item["id"].clone();
                     push(Row::event(event));
+                    continue;
+                }
+                if let Some(input) = inputs.delegated(item) {
+                    let first = opening == Some(index);
+                    let key = if first {
+                        format!("{turn_id}:input")
+                    } else {
+                        item["id"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("{turn_id}:{index}"))
+                    };
+                    push(Row {
+                        message: json!({"id":key,"role":"user","turnId":turn_id,
+                            "clientMessageId":if first {request} else {None},"nativeItemId":item["id"]}),
+                        text: Some(Text::Owned(input)),
+                        media: first.then_some(&params["input"]),
+                        activity: None,
+                    });
+                    final_reply = None;
                     continue;
                 }
                 let summary = tool_activity::summary(item);
@@ -589,7 +599,9 @@ pub(super) fn project<'a>(id: Uuid, state: &'a Value, revision: u64, epoch: Uuid
     };
     let native_goal = state.get("threadGoal");
     let mut controls = settings::permission(&state["latestThreadSettings"]);
-    if let Some(revision) = native_goal.and_then(|goal| crate::codex_goal::snapshot_revision(goal, id)) {
+    if let Some(revision) =
+        native_goal.and_then(|goal| crate::codex_goal::snapshot_revision(goal, id))
+    {
         controls["goalRevision"] = json!(revision);
     }
     View {
@@ -624,4 +636,3 @@ pub(super) fn project<'a>(id: Uuid, state: &'a Value, revision: u64, epoch: Uuid
             .collect(),
     }
 }
-

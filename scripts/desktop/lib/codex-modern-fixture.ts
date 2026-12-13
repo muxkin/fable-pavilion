@@ -9,6 +9,7 @@ import { encodeFrame, FrameReader } from '../../../packages/adapter-codex/src/fr
 export const MODERN_CODEX = {
   id: 'codex-modern',
   title: '新版 Codex 测试会话',
+  createdThreadId: '10000000-0000-4000-8000-000000000004',
   otherThreadId: '10000000-0000-4000-8000-000000000003',
 };
 
@@ -21,6 +22,7 @@ export async function createModernCodexFixture(directory: string, threadId: stri
   const errors: string[] = [];
   const sends: { callId: string; prompt: string; activeTurnId?: string }[] = [];
   const navCalls: string[] = [];
+  const creations: string[] = [];
   const time = 1_800_000_000_000;
   let status: 'notLoaded' | 'idle' | 'active' = 'notLoaded';
   let activeTurnId: string | undefined;
@@ -39,7 +41,14 @@ export async function createModernCodexFixture(directory: string, threadId: stri
           const reply = (result: unknown) => socket.write(encodeFrame({ id: call.id, result }));
           if (call.method === 'tools/list') {
             reply({
-              tools: ['navigate_to_codex_page', 'read_thread', 'send_message_to_thread'].map((name) => ({
+              tools: [
+                'navigate_to_codex_page',
+                'read_thread',
+                'send_message_to_thread',
+                'list_projects',
+                'list_threads',
+                'create_thread',
+              ].map((name) => ({
                 namespace: 'codex_app',
                 name,
               })),
@@ -52,9 +61,58 @@ export async function createModernCodexFixture(directory: string, threadId: stri
           const target = otherThread ? MODERN_CODEX.otherThreadId : threadId;
           assert.equal(call.params.threadId, target);
           assert.equal(call.params.hostId, 'local');
-          assert.equal(args.threadId, target);
+          if (!['list_projects', 'list_threads', 'create_thread'].includes(tool)) {
+            assert.equal(args.threadId, target);
+          }
           let result: unknown;
           switch (tool) {
+            case 'list_projects':
+              result = {
+                projects: [
+                  {
+                    projectId: 'desktop-id',
+                    hostId: 'local',
+                    projectKind: 'local',
+                    label: 'Desktop project',
+                    path: directory,
+                  },
+                ],
+              };
+              break;
+            case 'list_threads': {
+              const second = args.cursor === 'second';
+              assert.deepEqual(args, {
+                mode: 'history',
+                source: 'codex',
+                hostId: 'local',
+                limit: 50,
+                ...(second ? { cursor: 'second' } : {}),
+              });
+              result = {
+                threads: [
+                  {
+                    id: second ? MODERN_CODEX.otherThreadId : threadId,
+                    kind: 'codex',
+                    hostId: 'local',
+                    projectId: second ? null : 'desktop-id',
+                  },
+                ],
+                nextCursor: second ? null : 'second',
+              };
+              break;
+            }
+            case 'create_thread':
+              creations.push(callId);
+              if (args.prompt === 'Lost reply') {
+                socket.destroy();
+                return;
+              }
+              assert.deepEqual(args, {
+                target: { type: 'project', projectId: 'desktop-id', environment: { type: 'local' } },
+                prompt: 'Create once',
+              });
+              result = { hostId: 'local', threadId: MODERN_CODEX.createdThreadId };
+              break;
             case 'navigate_to_codex_page':
               assert.equal(args.hostId ?? 'local', 'local');
               navCalls.push(callId);
@@ -157,6 +215,7 @@ export async function createModernCodexFixture(directory: string, threadId: stri
     errors,
     sends,
     navCalls,
+    creations,
     setStatus: (value: typeof status) => {
       status = value;
       activeTurnId = undefined;

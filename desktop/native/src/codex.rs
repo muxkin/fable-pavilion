@@ -17,20 +17,21 @@ mod delivery;
 mod global_state;
 mod models;
 mod pages;
+mod projects;
+mod sidebar;
 pub(crate) use models::live_models;
 
 const PAGE_SIZE: usize = 30;
 const HISTORY_BYTES: u64 = 512 * 1024;
 const VISIBLE: &str = "archived=0 AND is_visible";
-const PROJECT: &str = "COALESCE(threads.project_id,assignment.value)";
-const PROJECT_JOIN: &str = "LEFT JOIN json_each(?1) assignment ON assignment.key=threads.id";
-const FIELDS: &str = "threads.id,COALESCE(name,title),cwd,updated_at_ms,COALESCE(threads.project_id,assignment.value)";
+const FIELDS: &str = "id,COALESCE(name,title),cwd,updated_at_ms,project_id";
 
 #[derive(Clone)]
 pub struct History {
     home: PathBuf,
     host_key: String,
     global_cache: Arc<Mutex<Option<global_state::LegacyState>>>,
+    sidebar: Arc<sidebar::Cache>,
     db_cache: Arc<Mutex<Option<CachedDatabase>>>,
     rollouts: crate::history_media::Rollouts,
     replies: crate::reply_history::ReplyHistory,
@@ -75,7 +76,6 @@ struct Cursor {
 struct ProjectIndex {
     names: HashMap<String, String>,
     order: Vec<String>,
-    memberships: String,
 }
 
 fn columns(db: &Connection, table: &str) -> Result<HashSet<String>> {
@@ -173,12 +173,13 @@ impl History {
             home: home.canonicalize()?,
             host_key: format!("local:{}", std::path::absolute(home)?.display()),
             global_cache: Default::default(),
+            sidebar: Default::default(),
             db_cache: Default::default(),
             rollouts: Default::default(),
             replies: Default::default(),
         };
         history.database()?.prepare(&format!(
-            "SELECT {FIELDS},rollout_path FROM threads {PROJECT_JOIN} WHERE {VISIBLE} LIMIT 0"
+            "SELECT {FIELDS},rollout_path FROM threads WHERE {VISIBLE} LIMIT 0"
         ))?;
         Ok(history)
     }
@@ -309,8 +310,8 @@ impl History {
                 let db = self.database()?;
                 let projects = self.project_index(&db)?;
                 let Some((thread, path)) = db.query_row(
-                    &format!("SELECT {FIELDS},rollout_path FROM threads {PROJECT_JOIN} WHERE threads.id=?2 AND {VISIBLE}"),
-                    params![projects.memberships, id],
+                    &format!("SELECT {FIELDS},rollout_path FROM project_threads WHERE id=?1 AND {VISIBLE}"),
+                    [id],
                     |row| Ok((read_thread(row, &projects.names)?, row.get::<_, Option<String>>(5)?)),
                 ).optional()? else { return Ok(None); };
                 if method == "thread.read" {
@@ -351,16 +352,15 @@ impl History {
             .map(|(id, _)| id)
             .collect();
         let mut stmt = db.prepare(&format!(
-            "SELECT {FIELDS} FROM threads {PROJECT_JOIN} WHERE {VISIBLE}
-             AND (?2 IS NULL OR (?2='none' AND {PROJECT} IS NULL) OR {PROJECT}=?2)
-             AND (?3='' OR instr(lower(COALESCE(name,title)), lower(?3))>0 OR {PROJECT} IN (SELECT value FROM json_each(?4)))
-             AND (?5 IS NULL OR updated_at_ms<?5 OR (updated_at_ms=?5 AND threads.id<?6))
-             ORDER BY updated_at_ms DESC,threads.id DESC LIMIT ?7"
+            "SELECT {FIELDS} FROM project_threads WHERE {VISIBLE}
+             AND (?1 IS NULL OR (?1='none' AND project_id IS NULL) OR project_id=?1)
+             AND (?2='' OR instr(lower(COALESCE(name,title)), lower(?2))>0 OR project_id IN (SELECT value FROM json_each(?3)))
+             AND (?4 IS NULL OR updated_at_ms<?4 OR (updated_at_ms=?4 AND id<?5))
+             ORDER BY updated_at_ms DESC,id DESC LIMIT ?6"
         ))?;
         let mut threads = stmt
             .query_map(
                 params![
-                    projects.memberships,
                     project,
                     search,
                     serde_json::to_string(&matching)?,
@@ -382,75 +382,6 @@ impl History {
             None
         };
         Ok(json!({"threads": threads, "nextCursor": next}))
-    }
-
-    fn project_index(&self, db: &Connection) -> Result<ProjectIndex> {
-        let mut stmt = db.prepare("SELECT id,name FROM projects ORDER BY position,id")?;
-        let native = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut order: Vec<_> = native.iter().map(|(id, _)| id.clone()).collect();
-        let mut names: HashMap<_, _> = native.into_iter().collect();
-        let state = self.project_state()?;
-        let aliases = &state["app-server-project-id-by-legacy-project-id-by-host"][&self.host_key];
-        let canonical = |id: &str| aliases[id].as_str().unwrap_or(id).to_owned();
-        if let Some(legacy) = state["local-projects"].as_object() {
-            for project in legacy.values() {
-                if let (Some(id), Some(name)) = (project["id"].as_str(), project["name"].as_str()) {
-                    let id = canonical(id);
-                    if let std::collections::hash_map::Entry::Vacant(entry) =
-                        names.entry(id.clone())
-                    {
-                        order.push(id);
-                        entry.insert(name.to_owned());
-                    }
-                }
-            }
-        }
-        let projectless: HashSet<_> = state["projectless-thread-ids"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
-        let memberships: HashMap<_, _> = state["thread-project-assignments"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter_map(|(thread, assignment)| {
-                let id = canonical(assignment["projectId"].as_str()?);
-                let host = &state["thread-project-membership-host-ids"][thread];
-                (!projectless.contains(thread.as_str())
-                    && (host.is_null() || host == "local" || host == self.host_key.as_str())
-                    && assignment["projectKind"] == "local"
-                    && names.contains_key(&id))
-                .then_some((thread, id))
-            })
-            .collect();
-        Ok(ProjectIndex {
-            names,
-            order,
-            memberships: serde_json::to_string(&memberships)?,
-        })
-    }
-
-    fn projects(&self) -> Result<Value> {
-        let db = self.database()?;
-        let index = self.project_index(&db)?;
-        let mut stmt = db.prepare(&format!(
-            "SELECT {PROJECT},COUNT(*) FROM threads {PROJECT_JOIN} WHERE {VISIBLE} GROUP BY {PROJECT}"
-        ))?;
-        let counts: HashMap<Option<String>, i64> = stmt
-            .query_map([index.memberships], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        let projects: Vec<_> = index.order.iter().map(|id| json!({
-            "id": id, "name": index.names[id], "count": counts.get(&Some(id.clone())).copied().unwrap_or_default()
-        })).collect();
-        Ok(
-            json!({"projects":projects,"total":counts.values().sum::<i64>(),"ungrouped":counts.get(&None).copied().unwrap_or_default()}),
-        )
     }
 
     pub fn media_context(&self, thread: Uuid) -> Result<(PathBuf, PathBuf)> {

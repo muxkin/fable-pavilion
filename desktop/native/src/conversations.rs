@@ -187,31 +187,43 @@ impl Request {
 }
 
 impl Change {
-    pub(crate) fn enable_bundled_first_turn(&mut self) {
-        if let Self::Create { prefer_blank, .. } = self {
-            *prefer_blank = true;
+    // Only a native image needs typed input when a text-only attachment
+    // reference would otherwise suffice. This choice is not part of the user's
+    // operation fingerprint. Keep the wire flag for older plugin versions.
+    pub(crate) fn prepare_images(&mut self, native: bool) {
+        if let Self::Create {
+            files,
+            prefer_blank,
+            ..
+        } = self
+        {
+            *prefer_blank = native && files.iter().any(Attachment::image);
         }
     }
 
+    // Both sides of the plugin protocol must agree on who sends the first turn.
+    // create_thread already delivers the prompt, regardless of follower IPC.
+    pub(crate) fn separate_first_turn(&self) -> bool {
+        matches!(self, Self::Create { skill_ids, plugin_ids, project_path, prefer_blank, .. }
+            if !skill_ids.is_empty() || !plugin_ids.is_empty() || project_path.is_some() || *prefer_blank)
+    }
+
     pub(crate) fn first_turn(&self) -> Option<FirstTurn> {
+        if !self.separate_first_turn() {
+            return None;
+        }
         let Self::Create {
             prompt,
             files,
-            project_path,
             skill_ids,
             plugin_ids,
             model,
             thinking,
-            prefer_blank,
             ..
         } = self
         else {
             return None;
         };
-        if skill_ids.is_empty() && plugin_ids.is_empty() && project_path.is_none() && !*prefer_blank
-        {
-            return None;
-        }
         Some(FirstTurn {
             text: prompt.clone(),
             files: files.clone(),
@@ -270,6 +282,7 @@ impl Change {
             return Outcome::Rejected("找不到本机会话".into());
         };
         let tools = desktop.tools.clone();
+        let separate_first_turn = self.separate_first_turn();
         let (tool, arguments) = match self {
             Self::ForkReply(turn) => {
                 let verified = match live.as_ref().and_then(|live| live.reply_forkable(&turn)) {
@@ -313,7 +326,7 @@ impl Change {
                 files,
                 skill_ids,
                 plugin_ids,
-                prefer_blank,
+                ..
             } => {
                 if model.is_some() || thinking.is_some() {
                     let valid = desktop.models().await.ok().is_some_and(|catalog| {
@@ -336,11 +349,7 @@ impl Change {
                         );
                     }
                 }
-                if !skill_ids.is_empty()
-                    || !plugin_ids.is_empty()
-                    || project_path.is_some()
-                    || prefer_blank
-                {
+                if separate_first_turn {
                     if !desktop.reply_fork.supports_blank() || !tools.catalog().has(Tool::Open) {
                         return Outcome::Rejected("此 Codex 桌面版本暂不支持自定义文件夹或新会话工具".into());
                     }
@@ -507,10 +516,10 @@ async fn wait_for_open(live: &Thread) -> Outcome {
 #[cfg(feature = "official-plugins")]
 #[derive(Serialize)]
 pub struct Project {
-    id: String,
-    name: String,
+    pub(crate) id: String,
+    pub(crate) name: String,
     #[serde(skip)]
-    desktop_id: String,
+    pub(crate) desktop_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<PathBuf>,
 }
@@ -571,3 +580,6 @@ pub async fn projects(tools: &AppTools, history: History, anchor: &str) -> Resul
         })
         .collect())
 }
+
+#[cfg(test)]
+mod creation_tests;

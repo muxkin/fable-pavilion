@@ -106,6 +106,44 @@ export async function verifyModernCodexRpc(
     assert.equal(cold.desktopIpcConnected, false);
     assert.equal(cold.writesEnabled, true);
     assert.equal(cold.capabilities.send, false);
+    const projects = await session.rpc<{ projects: unknown[]; ungrouped: number }>(rpc('/projects'));
+    assert.deepEqual(projects.projects, [{ id: 'native-id', name: 'Desktop project', count: 1 }]);
+    assert.equal(projects.ungrouped, 1);
+    const unassigned = await session.rpc<{ threads: { id: string }[] }>(rpc('/threads?project=none'));
+    assert.deepEqual(
+      unassigned.threads.map(({ id }) => id),
+      [MODERN_CODEX.otherThreadId],
+    );
+    const createId = crypto.randomUUID();
+    const create = rpc('/threads/new/create', 'POST', {
+      requestId: createId,
+      prompt: 'Create once',
+      projectId: 'native-id',
+    });
+    await session.rpc(create);
+    const created = await waitFor(async () => {
+      const operation = await currentOperation(createId);
+      return operation.state === 'completed' ? operation : undefined;
+    }, 'Creating a desktop project thread without follower IPC failed');
+    assert.equal(created.resultThreadId, MODERN_CODEX.createdThreadId);
+    await session.rpc(create);
+    const lostId = crypto.randomUUID();
+    const lost = rpc('/threads/new/create', 'POST', {
+      requestId: lostId,
+      prompt: 'Lost reply',
+      projectId: 'native-id',
+    });
+    await session.rpc(lost);
+    await waitFor(async () => {
+      const operation = await currentOperation(lostId);
+      return operation.state === 'uncertain' ? operation : undefined;
+    }, 'A lost desktop creation reply must remain uncertain');
+    await session.rpc(lost);
+    assert.deepEqual(fixture.creations, [`pocket-${createId}`, `pocket-${lostId}`]);
+    assert.equal(fixture.sends.length, existingSends, 'Desktop create was followed by a duplicate prompt');
+    console.log(
+      'Verified desktop project IDs, explicit unassignment and creation replay after a lost reply.',
+    );
     await session.request('watch', { threadId, backendId });
     const historical = await waitFor(
       () => (view?.canResumeForSend ? view : undefined),

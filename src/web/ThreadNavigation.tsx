@@ -312,8 +312,10 @@ export const ThreadNavigation = tsxComponent(function ThreadNavigation(_props: {
               ...item,
               title: live.title || item.title,
               updatedAt: Math.max(item.updatedAt ?? 0, live.updatedAt ?? 0),
-              projectId: live.projectId ?? item.projectId,
-              projectName: live.projectName ?? item.projectName,
+              // An explicit null clears any older assignment on a cached page.
+              ...(live.projectId !== undefined
+                ? { projectId: live.projectId, projectName: live.projectName }
+                : {}),
             }
           : item;
         return (

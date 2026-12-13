@@ -86,7 +86,6 @@ pub(crate) struct VerifiedUpload {
     pub sha256: String,
 }
 
-#[cfg(feature = "official-plugins")]
 impl Attachment {
     pub fn image(&self) -> bool {
         self.path

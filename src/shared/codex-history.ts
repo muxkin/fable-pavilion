@@ -8,9 +8,9 @@ function identity(message: Message) {
   const notice = message.role === 'tool' ? message.codex : undefined;
   return JSON.stringify([
     message.role,
-    id,
+    notice?.kind === 'turn-timing' ? (message.turnId ?? id) : id,
     notice?.kind,
-    notice && notice.kind !== 'turn-timing' && 'state' in notice ? notice.state : undefined,
+    notice?.kind === 'subagent' ? notice.state : undefined,
   ]);
 }
 
@@ -27,7 +27,7 @@ function userAlias(history: Message, live: Message) {
   // The rollout's provider message and the desktop's user item can have different IDs.
   const providerEcho =
     history.nativeItemId?.startsWith('msg_') && desktopUserId.test(live.nativeItemId ?? live.id);
-  const pendingInput = !live.nativeItemId && live.id === `${live.turnId}:input`;
+  const pendingInput = !live.nativeItemId && live.id.replace(/^live:/, '') === `${live.turnId}:input`;
   return (providerEcho || pendingInput) && sameContent(history, live);
 }
 
@@ -47,6 +47,16 @@ function legacyMatch(history: Message, live: Message) {
 
 function preserveArchivedMetadata(saved: Message, displayed: Message): Message {
   const sameTurn = !displayed.turnId || displayed.turnId === saved.turnId;
+  if (
+    saved.turnId &&
+    sameTurn &&
+    (saved.codex?.kind === 'turn-timing' || saved.codex?.kind === 'compaction') &&
+    saved.codex.state !== 'running' &&
+    displayed.codex?.kind === saved.codex.kind &&
+    displayed.codex.state === 'running'
+  )
+    return saved;
+  const createdAt = displayed.createdAt === undefined && sameTurn ? saved.createdAt : undefined;
   const boundary =
     saved.turnBoundary &&
     saved.turnId &&
@@ -56,9 +66,10 @@ function preserveArchivedMetadata(saved: Message, displayed: Message): Message {
     (!displayed.phase || displayed.phase === 'final_answer');
   const toolActions =
     displayed.role === 'tool' && !displayed.toolActions?.length && sameTurn ? saved.toolActions : undefined;
-  if (!boundary && !toolActions?.length) return displayed;
+  if (!boundary && !toolActions?.length && createdAt === undefined) return displayed;
   return {
     ...displayed,
+    ...(createdAt !== undefined ? { createdAt } : {}),
     ...(boundary ? { turnBoundary: true, turnId: saved.turnId } : {}),
     ...(toolActions?.length ? { toolActions } : {}),
   };
@@ -121,21 +132,30 @@ export function mergeCodexHistory(history: Message[], live: Message[]): Message[
     used.add(position);
   }
 
-  // Match repeated steering inputs one-to-one within their turn, starting at the latest page.
-  const lastUser = new Map<string, number>();
+  // An alias cannot cross a shared reply or tool. A page can start after an earlier
+  // identical input, leaving only the later steer in the current snapshot.
+  const lower = new Map<number, number>();
+  let floor = 0;
+  for (let row = 0; row < history.length; row++) {
+    const match = pairs.get(row);
+    if (match !== undefined && isPlacementAnchor(history[row])) floor = Math.max(floor, match + 1);
+    else if (history[row].role === 'user') lower.set(row, floor);
+  }
+  let ceiling = live.length;
   for (let row = history.length - 1; row >= 0; row--) {
     const message = history[row];
-    if (message.role !== 'user' || !message.turnId) continue;
     const match = pairs.get(row);
     if (match !== undefined) {
-      lastUser.set(message.turnId, match);
+      if (isPlacementAnchor(message)) ceiling = Math.min(ceiling, match);
       continue;
     }
-    for (let position = (lastUser.get(message.turnId) ?? live.length) - 1; position >= 0; position--) {
+    if (message.role !== 'user' || !message.turnId) continue;
+    const start = lower.get(row) ?? 0;
+    for (let position = ceiling - 1; position >= start; position--) {
       if (used.has(position) || !userAlias(message, live[position])) continue;
       pairs.set(row, position);
       used.add(position);
-      lastUser.set(message.turnId, position);
+      ceiling = position;
       break;
     }
   }
