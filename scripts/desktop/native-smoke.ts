@@ -817,6 +817,7 @@ try {
           version: manifest.version,
           config: {
             home: codexHome,
+            controlMode: 'desktop',
             socket: ipc?.path,
             appTools: browserExecutable ? ipc?.path : undefined,
             executable: ipc ? process.execPath : undefined,
@@ -842,7 +843,6 @@ try {
           version: manifest.version,
           config: {
             home: modernHome,
-            controlMode: 'delegated',
             socket: process.platform === 'win32'
               ? '\\\\.\\pipe\\agent-space-native-missing-' + crypto.randomUUID()
               : join(directory, 'missing-follower.sock'),

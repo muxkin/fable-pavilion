@@ -5,6 +5,15 @@ use tokio::net::UnixListener;
 
 #[tokio::test]
 async fn desktop_without_owner_cannot_delegate_or_use_historical_permissions() -> Result<()> {
+    verify_read_only(ControlMode::Desktop, true).await
+}
+
+#[tokio::test]
+async fn default_without_send_tool_preserves_read_only_state() -> Result<()> {
+    verify_read_only(ControlMode::default(), false).await
+}
+
+async fn verify_read_only(control_mode: ControlMode, advertise_send: bool) -> Result<()> {
     let dir = tempfile::tempdir_in("/tmp")?;
     let home = dir.path();
     fs::set_permissions(home, fs::Permissions::from_mode(0o700))?;
@@ -25,6 +34,7 @@ async fn desktop_without_owner_cannot_delegate_or_use_historical_permissions() -
     let listener = UnixListener::bind(&socket)?;
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
     let options = Options {
+        control_mode,
         home: Some(home.into()),
         app_tools: Some(socket),
         executable: Some(std::env::current_exe()?),
@@ -36,10 +46,11 @@ async fn desktop_without_owner_cannot_delegate_or_use_historical_permissions() -
         let (mut catalog, _) = listener.accept().await?;
         let request = read_frame(&mut catalog).await?;
         assert_eq!(request["method"], "tools/list");
-        let reply = serde_json::to_vec(&json!({"id":request["id"],"result":{"tools":[
-            {"namespace":"codex_app","name":"read_thread"},
-            {"namespace":"codex_app","name":"send_message_to_thread"}
-        ]}}))?;
+        let mut tools = vec![json!({"namespace":"codex_app","name":"read_thread"})];
+        if advertise_send {
+            tools.push(json!({"namespace":"codex_app","name":"send_message_to_thread"}));
+        }
+        let reply = serde_json::to_vec(&json!({"id":request["id"],"result":{"tools":tools}}))?;
         catalog.write_u32_le(reply.len() as u32).await?;
         catalog.write_all(&reply).await?;
         let (mut stream, _) = listener.accept().await?;

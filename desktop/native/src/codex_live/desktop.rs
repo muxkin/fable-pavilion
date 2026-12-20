@@ -395,13 +395,8 @@ struct Command {
     reply: oneshot::Sender<Outcome>,
 }
 
-async fn follow(
-    stream: Stream,
-    history: &History,
-    id: Uuid,
-    commands: &mut mpsc::Receiver<Command>,
-    updates: &watch::Sender<Option<Arc<View>>>,
-) -> Result<()> {
+async fn discover_owner(desktop: &Desktop, id: Uuid) -> Result<(Wire, String)> {
+    let stream = desktop.endpoint.open().await?;
     let mut wire = Wire::new(stream);
     let initial = wire
         .call(
@@ -432,6 +427,17 @@ async fn follow(
         .filter(|id| !id.is_empty())
         .context("Codex 会话尚未打开")?
         .to_owned();
+    Ok((wire, owner))
+}
+
+async fn follow(
+    desktop: &Desktop,
+    id: Uuid,
+    commands: &mut mpsc::Receiver<Command>,
+    updates: &watch::Sender<Option<Arc<View>>>,
+) -> Result<()> {
+    let (mut wire, owner) = discover_owner(desktop, id).await?;
+    let history = &desktop.history;
     let mut follower = Follower {
         id,
         owner,

@@ -30,12 +30,30 @@ use uuid::Uuid;
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum ControlMode {
+    /// Prefer a verified native owner and otherwise use advertised desktop tools.
     #[default]
+    Auto,
     Desktop,
     /// The host explicitly designates its local App Server as the session owner.
     Shared,
     Delegated,
     Standalone,
+}
+
+impl ControlMode {
+    fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
+
+    #[cfg(feature = "official-plugins")]
+    pub(crate) fn follows_desktop(self) -> bool {
+        matches!(self, Self::Auto | Self::Desktop)
+    }
+
+    #[cfg(feature = "official-plugins")]
+    pub(crate) fn allows_delegation(self) -> bool {
+        matches!(self, Self::Auto | Self::Delegated)
+    }
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
@@ -67,7 +85,7 @@ pub(crate) struct Availability {
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub(crate) struct Options {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "ControlMode::is_auto")]
     pub control_mode: ControlMode,
     pub home: Option<PathBuf>,
     pub root: Option<PathBuf>,
@@ -159,7 +177,7 @@ impl Local {
             .as_ref()
             .is_some_and(|desktop| desktop.reply_fork.supports_blank());
         let control_mode = self.desktop.as_ref().map(|d| d.mode).unwrap_or_default();
-        let delegated = control_mode == ControlMode::Delegated && catalog.can_message();
+        let delegated = control_mode.allows_delegation() && catalog.can_message();
         let standalone = control_mode == ControlMode::Standalone
             && bundled_app_server
             && catalog.has(Tool::ReadThread);
@@ -467,7 +485,7 @@ impl Local {
         if matches!(change, conversations::Change::Create { .. }) {
             let allowed = match desktop.mode {
                 ControlMode::Desktop | ControlMode::Shared => false,
-                ControlMode::Delegated => !change.separate_first_turn(),
+                ControlMode::Auto | ControlMode::Delegated => !change.separate_first_turn(),
                 ControlMode::Standalone => change.separate_first_turn(),
             };
             if !allowed {

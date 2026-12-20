@@ -30,7 +30,7 @@
       "home": "/absolute/path/to/codex-home",
       "socket": "/absolute/path/to/codex.sock",
       "appTools": "/absolute/path/to/app-tools.sock",
-      "controlMode": "desktop"
+      "controlMode": "auto"
     },
     "secrets": {}
   },
@@ -124,16 +124,17 @@ agent-space-native --adapter result <REQUEST_ID>
 
 ### Codex 会话控制模式
 
-在各实例的 `config.controlMode` 中指定模式。默认实例还可用 `POCKET_NATIVE_CODEX_CONTROL_MODE` 覆盖该配置。未配置时使用 `desktop`，不接受未知值。切换配置后重启适配器。远程消息不能改变模式。
+在各实例的 `config.controlMode` 中指定模式。默认实例还可用 `POCKET_NATIVE_CODEX_CONTROL_MODE` 覆盖该配置。未配置时使用 `auto`，不接受未知值。切换配置后重启适配器。远程消息不能改变模式。
 
 | 模式 | 已有会话 | 新会话 |
 | --- | --- | --- |
+| `auto` | 优先按 `desktop` 规则连接。没有确认原生会话时，桌面同时提供 `read_thread` 和 `send_message_to_thread` 才能代发 | 具备代发能力且桌面提供 `list_projects` 与 `create_thread` 时，按 `delegated` 规则新建 |
 | `desktop` | 使用桌面 IPC 跟随会话持有者。IPC 不可用时，只有桌面 `read_thread` 确认本机目标处于 `active` 或 `idle`，并且共享 App Server 的 `thread/loaded/list` 包含同一 ID，才尝试加入。核对 `thread/resume` 响应后，通过同一连接处理输入、设置、实时事件和审批 | 在 Codex 桌面新建。工作台不会用工具代发首条消息 |
 | `shared` | 信任本机所选 Codex 主目录的共享 App Server。只加入该服务已加载且本机历史可见的会话。无需桌面工具确认，桌面未运行时也可能控制该服务中的会话 | 在连接同一服务的桌面新建并打开 |
 | `delegated` | 通过桌面 `send_message_to_thread` 代发，支持文本和文件引用。消息可能带有 ChatGPT 来源标签，无法读取或指定桌面输入框的权限 | 使用 `list_projects` 取得桌面项目 ID，`create_thread` 一次提交项目和首条消息。回执不明确时不重发 |
 | `standalone` | 桌面报告 `notLoaded` 时，发送前复核状态并启动内置 `codex app-server --listen stdio://`。写锁冲突、连接失败或指定权限未获确认时拒绝发送 | 独立创建空会话，再提交原生首条输入。支持技能、插件、自定义目录和原生图片。桌面侧栏可能显示未分类 |
 
-默认模式下，桌面 IPC 不可用且桌面和共享服务没有同时确认目标时，工作台可通过桌面工具读取消息和活动状态。此时没有发送、追加、审批或权限修改能力。独立模式遇到已加载的桌面会话时也只提供查看。两种情况都不会调用代发工具。数据库中的历史权限不代表桌面输入框的当前选择。
+自动模式按会话选择通道，不启动独立服务。代发期间，桌面决定执行权限，工作台不提供原生权限修改、审批或中断。原生连接恢复时重新确认会话，旧连接的请求不会在新连接上重发。显式选择 `desktop` 或 `shared` 时，原生连接不可用就只读。独立模式遇到已加载的桌面会话时也只提供查看。数据库中的历史权限不代表桌面输入框的当前选择。
 
 #### Linux 共享服务接入
 

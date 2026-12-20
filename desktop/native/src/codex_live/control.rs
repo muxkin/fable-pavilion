@@ -18,7 +18,7 @@ pub(super) enum Route {
 impl Route {
     pub(super) fn select(mode: ControlMode, status: &str, cli: bool, can_delegate: bool) -> Self {
         match mode {
-            ControlMode::Delegated if can_delegate => Self::Delegate,
+            _ if mode.allows_delegation() && can_delegate => Self::Delegate,
             ControlMode::Standalone if cli && status == "notLoaded" => Self::Standalone,
             _ => Self::Observe,
         }
@@ -37,6 +37,30 @@ impl Command {
             None
         }
     }
+}
+
+async fn run_desktop(
+    desktop: &Desktop,
+    id: Uuid,
+    commands: &mut mpsc::Receiver<Command>,
+    updates: &watch::Sender<Option<Arc<View>>>,
+) -> anyhow::Result<()> {
+    if desktop.mode.follows_desktop() {
+        // Only try another transport during discovery. Once a view was published,
+        // invalidate its epoch before reconnecting, even if a reply was lost.
+        let result = follow(desktop, id, commands, updates).await;
+        if result.is_ok() || updates.borrow().is_some() {
+            return result;
+        }
+        if desktop_tools::desktop_loaded(desktop, id).await {
+            match app_server_stream::try_run(&desktop.history, id, commands, updates).await {
+                Ok(true) => return Ok(()),
+                Err(error) if updates.borrow().is_some() => return Err(error),
+                _ => {}
+            }
+        }
+    }
+    desktop_tools::run(desktop, id, commands, updates).await
 }
 
 pub(super) async fn run_thread(
@@ -62,20 +86,8 @@ pub(super) async fn run_thread(
                 Ok(false) => Err(anyhow::anyhow!("共享服务尚未加载此会话")),
                 Err(error) => Err(error),
             }
-        } else if desktop.mode == ControlMode::Desktop
-            && let Ok(stream) = desktop.endpoint.open().await
-        {
-            follow(stream, &desktop.history, id, &mut commands, &updates).await
-        } else if desktop.mode == ControlMode::Desktop
-            && desktop_tools::desktop_loaded(&desktop, id).await
-        {
-            match app_server_stream::try_run(&desktop.history, id, &mut commands, &updates).await {
-                Ok(true) => Ok(()),
-                Ok(false) => desktop_tools::run(&desktop, id, &mut commands, &updates).await,
-                Err(error) => Err(error),
-            }
         } else {
-            desktop_tools::run(&desktop, id, &mut commands, &updates).await
+            run_desktop(&desktop, id, &mut commands, &updates).await
         };
         updates.send_replace(None);
         if result.is_ok() {
@@ -104,8 +116,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn polling_never_infers_writer_from_available_tools_or_cli() {
+    fn polling_respects_control_policy_and_never_defaults_to_standalone() {
         for status in ["notLoaded", "idle", "active", "systemError"] {
+            assert_eq!(
+                Route::select(ControlMode::default(), status, true, false),
+                Route::Observe
+            );
+            assert_eq!(
+                Route::select(ControlMode::default(), status, true, true),
+                Route::Delegate
+            );
             assert_eq!(
                 Route::select(ControlMode::Desktop, status, true, true),
                 Route::Observe

@@ -60,7 +60,6 @@ pub(super) async fn run(
     let tools = &desktop.tools;
     let history = &desktop.history;
     let mode = desktop.mode;
-    let can_delegate = mode == ControlMode::Delegated && tools.refresh().await.can_message();
     let lookup = history.clone();
     let anchor = tokio::task::spawn_blocking(move || lookup.anchor(&id.to_string())).await??;
     let bundled_cli = if mode == ControlMode::Standalone {
@@ -106,7 +105,7 @@ pub(super) async fn run(
                     IDLE_POLL_INTERVAL
                 };
                 next_refresh = tokio::time::Instant::now() + poll_delay;
-                let selected = Route::select(mode, &activity.status, bundled_cli.is_some(), can_delegate);
+                let selected = Route::select(mode, &activity.status, bundled_cli.is_some(), tools.catalog().can_message());
                 if route != selected {
                     route = selected;
                     epoch = Uuid::new_v4();
@@ -177,13 +176,13 @@ pub(super) async fn run(
                     updates.send_replace(Some(Arc::new(view)));
                 }
             }
-            _ = check_app_server.tick(), if mode == ControlMode::Desktop && desktop_active => {
+            _ = check_app_server.tick(), if mode.follows_desktop() && desktop_active => {
                 if app_server_stream::is_thread_loaded(history.home(), id).await {
                     bail!("Codex 共享 App Server 实时通道已就绪");
                 }
             }
-            _ = check_legacy.tick(), if mode == ControlMode::Desktop => {
-                if timeout(Duration::from_millis(750), desktop.endpoint.open()).await.is_ok_and(|result| result.is_ok()) {
+            _ = check_legacy.tick(), if mode.follows_desktop() => {
+                if timeout(Duration::from_secs(2), super::discover_owner(desktop, id)).await.is_ok_and(|result| result.is_ok()) {
                     bail!("Codex 实时 IPC 已恢复");
                 }
             }

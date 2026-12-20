@@ -270,7 +270,7 @@ impl Change {
             {
                 return Outcome::Completed(None);
             }
-            if desktop.mode != crate::codex_service::ControlMode::Desktop
+            if !desktop.mode.follows_desktop()
                 || !desktop.ipc_available().await
             {
                 return if desktop.tools.refresh().await.has(Tool::ReadThread) {

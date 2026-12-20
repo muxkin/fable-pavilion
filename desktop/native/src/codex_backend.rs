@@ -160,7 +160,7 @@ impl Selection {
         } else if let Some(mode) = config.get("controlMode") {
             serde_json::from_value(mode.clone()).context("Codex controlMode 配置无效")?
         } else {
-            ControlMode::Desktop
+            ControlMode::default()
         };
         let explicit_home = variable("POCKET_NATIVE_CODEX_HOME").or_else(|| configured("home"));
         let explicit = explicit_home.is_some();
@@ -975,7 +975,7 @@ pub(crate) fn info(available: Availability, transport: Option<LiveTransport>) ->
     Some(json!({
         "id":ID,"product":"codex","name":"Codex","connected":available.ipc_online || status["connected"] == true,"version":null,"profile":"rust-native",
         "presentation":{"description":"Codex 桌面","creation":{"empty":true,"attachments":available.create_attachments,"tools":available.create_tools,"createProject":available.create_tools,"permission":"native","preset":false,"plan":false,"notice":match available.control_mode {
-            ControlMode::Delegated => "桌面工具代发首条消息，权限由 Codex 决定",
+            ControlMode::Auto | ControlMode::Delegated => "桌面工具代发首条消息，权限由 Codex 决定",
             ControlMode::Standalone => "由独立 App Server 创建和执行",
             ControlMode::Desktop | ControlMode::Shared => "请在 Codex 桌面新建会话",
         }},"plan":"settings","fileReferences":false,"exportLog":false,"nativeCommands":false},

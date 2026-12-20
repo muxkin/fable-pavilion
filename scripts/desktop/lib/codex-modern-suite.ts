@@ -88,6 +88,7 @@ export async function verifyModernCodexRpc(
       writesEnabled: boolean;
       capabilities: {
         openThread: boolean;
+        newThread: boolean;
         send: boolean;
         steer: boolean;
         interrupt: boolean;
@@ -106,6 +107,7 @@ export async function verifyModernCodexRpc(
     }, 'Codex did not advertise historical resume through app tools');
     assert.equal(cold.desktopIpcConnected, false);
     assert.equal(cold.writesEnabled, true);
+    assert.equal(cold.capabilities.newThread, true);
     assert.equal(cold.capabilities.send, false);
     const projects = await session.rpc<{ projects: unknown[]; ungrouped: number }>(rpc('/projects'));
     assert.deepEqual(projects.projects, [{ id: 'native-id', name: 'Desktop project', count: 1 }]);
