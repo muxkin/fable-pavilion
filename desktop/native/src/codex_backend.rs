@@ -1,6 +1,6 @@
 use crate::{
     codex_live::{Action, Outcome, View},
-    codex_service::{Availability, Options},
+    codex_service::{Availability, ControlMode, Options},
     conversations::{Change, FirstTurn},
     history_media::Source,
     migration::GatewayEnvironment,
@@ -31,6 +31,7 @@ const VOICE_RPC_TIMEOUT: Duration = Duration::from_secs(6);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum LiveTransport {
+    Observe,
     AppTools {
         supports_steer: bool,
         file_references: bool,
@@ -154,6 +155,13 @@ impl Selection {
             })
             .transpose()
         };
+        let control_mode = if let Some(mode) = variable("POCKET_NATIVE_CODEX_CONTROL_MODE") {
+            serde_json::from_value(Value::String(mode.to_string_lossy().into_owned()))?
+        } else if let Some(mode) = config.get("controlMode") {
+            serde_json::from_value(mode.clone()).context("Codex controlMode 配置无效")?
+        } else {
+            ControlMode::Desktop
+        };
         let explicit_home = variable("POCKET_NATIVE_CODEX_HOME").or_else(|| configured("home"));
         let explicit = explicit_home.is_some();
         let home = explicit_home
@@ -164,6 +172,7 @@ impl Selection {
             version,
             read_only,
             options: Options {
+                control_mode,
                 home: absolute(home)?,
                 root: absolute(configured("root").or_else(|| variable("POCKET_CODEX_ROOT")))?,
                 socket: absolute(
@@ -304,6 +313,14 @@ impl Backend {
         self.available().create_attachments
     }
 
+    pub(crate) fn shared(&self) -> bool {
+        self.available().control_mode == ControlMode::Shared
+    }
+
+    pub(crate) fn standalone(&self) -> bool {
+        self.available().control_mode == ControlMode::Standalone
+    }
+
     pub(crate) fn has_creation_tools(&self) -> bool {
         self.available().create_tools
     }
@@ -347,6 +364,15 @@ impl Backend {
                     && let Ok(available) =
                         serde_json::from_value::<Availability>(value["availability"].clone())
                 {
+                    // An older plugin can silently change the sender after a lock failure.
+                    let available = if value["availability"]["control_mode"].is_string() {
+                        available
+                    } else {
+                        Availability {
+                            history: available.history,
+                            ..Default::default()
+                        }
+                    };
                     *remote
                         .available
                         .lock()
@@ -592,13 +618,19 @@ impl Backend {
         request: Uuid,
         action: Action,
     ) -> Outcome {
+        let Some(view) = live.view() else {
+            return Outcome::Rejected("尚未取得 Codex 会话状态，请稍后重试".into());
+        };
+        if view.observing() || view.thread["controlSource"].is_null() {
+            return Outcome::Rejected("未确认当前会话的控制通道，操作未执行".into());
+        }
         match &self.inner {
             Some(remote) => remote
                 .outcome(
                     "codex/execute",
                     request,
                     json!({
-                        "thread":thread,"watchId":live.watch_id(),"request":request,"action":action,
+                        "thread":thread,"watchId":live.watch_id(),"epoch":view.epoch,"request":request,"action":action,
                     }),
                     Duration::from_secs(40),
                 )
@@ -615,6 +647,9 @@ impl Backend {
         change: Change,
     ) -> Outcome {
         match &self.inner {
+            Some(_) if matches!(change, Change::Create { .. }) && !self.available().create => {
+                Outcome::Rejected("当前模式不支持远程新建，请在 Codex 桌面创建会话".into())
+            }
             Some(remote) => remote.outcome("codex/manage", request, json!({
                 "thread":thread,"watchId":live.map(Live::watch_id),"request":request,"change":change,
             }), Duration::from_secs(75)).await,
@@ -833,7 +868,8 @@ async fn follow(
 }
 
 pub(crate) fn status(available: Availability, transport: Option<LiveTransport>) -> Value {
-    let online = available.desktop && transport.is_some();
+    let observing = transport == Some(LiveTransport::Observe);
+    let online = available.desktop && transport.is_some() && !observing;
     let full_control = online && transport == Some(LiveTransport::Follower);
     let live_app_server = online
         && matches!(
@@ -869,10 +905,11 @@ pub(crate) fn status(available: Availability, transport: Option<LiveTransport>) 
         );
     let interrupt = full_control || app_server;
     let model_settings = full_control || app_server;
-    let open = (available.open && (available.ipc_online || full_control))
+    let open = available.control_mode != ControlMode::Shared && ((available.open && (available.ipc_online || full_control))
         || available.app_tool_messages
-        || (online && matches!(transport, Some(LiveTransport::AppTools { .. })));
-    let connected = online || open || available.create || available.rename || available.fork;
+        || (online && matches!(transport, Some(LiveTransport::AppTools { .. }))));
+    let connected =
+        observing || online || open || available.create || available.rename || available.fork;
     let reason = match (connected, available.history) {
         (true, _) => None,
         (_, true) => Some("请先在本机 Codex 打开此会话。仍可查看已有历史。"),
@@ -880,7 +917,7 @@ pub(crate) fn status(available: Availability, transport: Option<LiveTransport>) 
     };
     json!({
         "connected":connected,"desktopIpcConnected":available.ipc_online,"desktopVersion":null,"supportedVersion":connected,
-        "writesEnabled":connected,"reason":reason,
+        "writesEnabled":connected && !observing,"reason":reason,
         "capabilities":{
             "send":online,"steer":steer,"interrupt":interrupt,"modelSettings":model_settings,
             "modelSettingControls":{"planMode":interactive,"serviceTier":interactive},
@@ -937,7 +974,11 @@ pub(crate) fn info(available: Availability, transport: Option<LiveTransport>) ->
     }
     Some(json!({
         "id":ID,"product":"codex","name":"Codex","connected":available.ipc_online || status["connected"] == true,"version":null,"profile":"rust-native",
-        "presentation":{"description":"Codex 桌面","creation":{"empty":true,"attachments":available.create_attachments,"tools":available.create_tools,"createProject":available.create_tools,"permission":"native","preset":false,"plan":false,"notice":"沿用 Codex 创建权限"},"plan":"settings","fileReferences":false,"exportLog":false,"nativeCommands":false},
+        "presentation":{"description":"Codex 桌面","creation":{"empty":true,"attachments":available.create_attachments,"tools":available.create_tools,"createProject":available.create_tools,"permission":"native","preset":false,"plan":false,"notice":match available.control_mode {
+            ControlMode::Delegated => "桌面工具代发首条消息，权限由 Codex 决定",
+            ControlMode::Standalone => "由独立 App Server 创建和执行",
+            ControlMode::Desktop | ControlMode::Shared => "请在 Codex 桌面新建会话",
+        }},"plan":"settings","fileReferences":false,"exportLog":false,"nativeCommands":false},
         "capabilities":capabilities,
     }))
 }

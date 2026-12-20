@@ -7,7 +7,6 @@ use super::{
 use crate::{
     codex::History,
     codex_goal::{AppServer, thread_loaded},
-    settings,
 };
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -17,6 +16,9 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 use uuid::Uuid;
+
+#[path = "app_server_settings.rs"]
+mod app_server_settings;
 
 const DELTA_FLUSH_DELAY: Duration = Duration::from_millis(45);
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -46,11 +48,10 @@ pub(super) enum StdioHandoff {
     /// The stdio session ran and exited cleanly (idle release or unwatch).
     Completed,
     /// Another writer (e.g. Codex Desktop's private stdio app-server) holds the
-    /// thread writer lock. Caller should fall back to `codex-app-tools` with
-    /// the untouched `Command`.
+    /// thread writer lock. Return the unsent command for rejection.
     WriterLocked(Command),
     /// Could not start or attach the bundled stdio app-server before sending
-    /// the command. Caller may fall back safely with the untouched `Command`.
+    /// the command. Return the unsent command for rejection.
     Failed(Command),
 }
 
@@ -73,18 +74,7 @@ pub(super) async fn try_run(
         return Ok(false);
     };
     let mut transport = StreamTransport::WebSocket(server);
-    let result = run_loop(
-        &mut transport,
-        history,
-        id,
-        None,
-        None,
-        None,
-        None,
-        commands,
-        updates,
-    )
-    .await;
+    let result = run_loop(&mut transport, history, id, commands, updates).await;
     transport.shutdown(id).await;
     result.map(|()| true)
 }
@@ -134,8 +124,22 @@ async fn run_stdio_with_idle(
     };
     let mut transport = StreamTransport::Stdio(server);
     let mut state = StreamState::new(id, updates);
-    match resume_thread(&mut transport, &mut state, id, pending_permission.as_deref()).await {
+    state.standalone = true;
+    match resume_thread(
+        &mut transport,
+        &mut state,
+        id,
+        pending_permission.as_deref(),
+    )
+    .await
+    {
         ResumeResult::Ok(reply) => {
+            if reply["result"]["thread"]["id"] != json!(id)
+                || !confirmed_permission(&reply["result"], pending_permission.as_deref())
+            {
+                transport.shutdown(id).await;
+                return StdioHandoff::Failed(initial);
+            }
             let fallback_title = lookup_fallback_title(history, id).await;
             state.apply_resume(&reply["result"], fallback_title.as_deref());
             state.publish();
@@ -180,42 +184,31 @@ pub(super) async fn is_thread_loaded(home: &Path, id: Uuid) -> bool {
     .unwrap_or(false)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_loop(
     transport: &mut StreamTransport,
     history: &History,
     id: Uuid,
-    initial: Option<Command>,
-    pending_settings: Option<(String, String)>,
-    pending_permission: Option<&str>,
-    idle_release: Option<Duration>,
     commands: &mut mpsc::Receiver<Command>,
     updates: &watch::Sender<Option<Arc<View>>>,
 ) -> Result<()> {
     let mut state = StreamState::new(id, updates);
-    let resume = match resume_thread(transport, &mut state, id, pending_permission).await {
+    let resume = match resume_thread(transport, &mut state, id, None).await {
         ResumeResult::Ok(reply) => reply,
         ResumeResult::WriterLocked => anyhow::bail!("Codex 会话正由其他进程占用"),
         ResumeResult::Failed => anyhow::bail!("Codex App Server 无法加入会话"),
     };
+    anyhow::ensure!(
+        resume["result"]["thread"]["id"] == json!(id)
+            && matches!(
+                resume["result"]["thread"]["status"]["type"].as_str(),
+                Some("idle" | "active")
+            ),
+        "共享 App Server 未确认当前会话"
+    );
     let fallback_title = lookup_fallback_title(history, id).await;
     state.apply_resume(&resume["result"], fallback_title.as_deref());
     state.publish();
-    if let Some(command) = initial {
-        let outcome = execute_command(
-            transport,
-            &mut state,
-            command.request,
-            command.kind,
-            pending_settings.as_ref(),
-        )
-        .await;
-        let _ = command.reply.send(outcome);
-        if state.needs_publish {
-            state.publish();
-        }
-    }
-    pump_loop(transport, &mut state, idle_release, commands).await
+    pump_loop(transport, &mut state, None, commands).await
 }
 
 async fn pump_loop(
@@ -227,6 +220,7 @@ async fn pump_loop(
     let mut dirty_since: Option<Instant> = None;
     let mut idle_since: Option<Instant> = state.is_idle().then(Instant::now);
     loop {
+        anyhow::ensure!(!state.closed, "Codex 会话已关闭");
         let flush_at = dirty_since
             .map(|since| since + DELTA_FLUSH_DELAY)
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
@@ -275,6 +269,7 @@ async fn pump_loop(
                 if dirty_since.take().is_some() {
                     state.publish();
                 }
+                let Some(command) = command.for_view(state.updates) else { continue };
                 let outcome = execute_command(
                     transport,
                     state,
@@ -291,6 +286,18 @@ async fn pump_loop(
             }
         }
     }
+}
+
+fn confirmed_permission(result: &Value, requested: Option<&str>) -> bool {
+    requested.is_none_or(|id| {
+        app_server_tools::permission_wire(id).is_some_and(|(_, sandbox, policy)| {
+            result["sandbox"]["type"] == sandbox
+                && result["approvalPolicy"] == policy
+                && result["activePermissionProfile"]["id"]
+                    .as_str()
+                    .is_none_or(|actual| id == actual)
+        })
+    })
 }
 
 enum ResumeResult {
@@ -331,7 +338,8 @@ async fn resume_thread(
     {
         Ok(reply) if reply["error"].is_null() => return ResumeResult::Ok(reply),
         Ok(reply) if is_writer_lock_error(&reply["error"]) => return ResumeResult::WriterLocked,
-        _ => {}
+        Ok(reply) if reply["error"]["code"] == -32602 => {}
+        _ => return ResumeResult::Failed,
     }
     let mut fallback = json!({"threadId": id, "excludeTurns": false});
     if let Some((sandbox_mode, _, approval_policy)) =
@@ -395,8 +403,10 @@ async fn call_and_drain(
                 }
                 return Ok(message);
             }
-            if !matches!(state.handle_incoming(message), IncomingEffect::None) {
-                state.needs_publish = true;
+            match state.handle_incoming(message) {
+                IncomingEffect::Closed => anyhow::bail!("Codex 会话已关闭"),
+                IncomingEffect::None => {}
+                _ => state.needs_publish = true,
             }
         }
         anyhow::bail!("Codex App Server 已断开")
@@ -520,7 +530,9 @@ async fn execute_command(
                 Ok(reply) => reply["result"]["turn"]["id"]
                     .as_str()
                     .filter(|v| !v.is_empty())
-                    .map_or(Outcome::Uncertain, |turn| Outcome::Accepted(turn.to_owned())),
+                    .map_or(Outcome::Uncertain, |turn| {
+                        Outcome::Accepted(turn.to_owned())
+                    }),
                 Err(_) => Outcome::Uncertain,
             }
         }
@@ -586,125 +598,10 @@ async fn execute_command(
             }
         }
         Action::Settings { input } => {
-            if settings::model_request(&view, &input).is_err() {
-                return Outcome::Rejected("桌面设置已变化，请刷新后重试".into());
-            }
-            let mut params = json!({
-                "threadId": id,
-                "model": input["model"],
-                "effort": input["effort"],
-            });
-            if let Some(tier) = input.get("serviceTier") {
-                params["serviceTier"] = if tier == "default" {
-                    Value::Null
-                } else {
-                    tier.clone()
-                };
-            }
-            if let Some(mode) = input["mode"].as_str() {
-                params["collaborationMode"] = json!({
-                    "mode": mode,
-                    "settings": {
-                        "model": input["model"],
-                        "reasoning_effort": input["effort"],
-                        "developer_instructions": null,
-                    }
-                });
-            }
-            let reply =
-                call_and_drain(transport, "thread/settings/update", params, state, RPC_TIMEOUT)
-                    .await;
-            let reply = match reply {
-                Ok(reply) if reply["error"]["code"].as_i64() == Some(-32601) => {
-                    state.plan_mode_supported = false;
-                    state.publish();
-                    if input
-                        .get("mode")
-                        .is_some_and(|mode| *mode != view.thread["mode"])
-                    {
-                        return Outcome::Rejected("此版本的 Codex 不支持切换计划模式".into());
-                    }
-                    let mut params = json!({
-                        "threadId": id,
-                        "excludeTurns": true,
-                        "model": input["model"],
-                        "config": {"model_reasoning_effort": input["effort"]},
-                    });
-                    if let Some(tier) = input.get("serviceTier") {
-                        params["serviceTier"] = if tier == "default" {
-                            Value::Null
-                        } else {
-                            tier.clone()
-                        };
-                    }
-                    let reply =
-                        call_and_drain(transport, "thread/resume", params, state, RPC_TIMEOUT).await;
-                    if let Ok(response) = &reply
-                        && response["error"].is_null()
-                        && !settings::resume_confirms_model(&input, &view.thread, &response["result"])
-                    {
-                        return Outcome::Uncertain;
-                    }
-                    reply
-                }
-                other => other,
-            };
-            match reply {
-                Ok(reply) if reply["error"]["code"].as_i64().is_some() => {
-                    Outcome::Rejected("Codex 拒绝更新模型设置，请刷新后重试".into())
-                }
-                Ok(reply) => {
-                    state.apply_settings_change(&input, &reply["result"]);
-                    state.publish();
-                    Outcome::Completed(None)
-                }
-                Err(_) => Outcome::Uncertain,
-            }
+            app_server_settings::update(transport, state, &view, &input, false).await
         }
         Action::Permission { input } => {
-            if settings::permission_request(&view, &input).is_err() {
-                return Outcome::Rejected("会话权限已变化，请重新打开权限面板".into());
-            }
-            let Some(permission_id) = input["value"].as_str() else {
-                return Outcome::Rejected("权限选项无效".into());
-            };
-            let Some((sandbox_mode, sandbox_type, approval_policy)) =
-                app_server_tools::permission_wire(permission_id)
-            else {
-                return Outcome::Rejected("权限选项无效".into());
-            };
-            let reply = call_and_drain(
-                transport,
-                "thread/resume",
-                json!({
-                    "threadId": id,
-                    "excludeTurns": true,
-                    "sandbox": sandbox_mode,
-                    "approvalPolicy": approval_policy,
-                    "approvalsReviewer": "user",
-                }),
-                state,
-                RPC_TIMEOUT,
-            )
-            .await;
-            match reply {
-                Ok(reply) if reply["error"]["code"].as_i64().is_some() => {
-                    Outcome::Rejected("Codex 拒绝更新会话权限，请刷新后重试".into())
-                }
-                Ok(reply) => {
-                    let data = &reply["result"];
-                    if data["sandbox"]["type"] == sandbox_type
-                        && data["approvalPolicy"] == approval_policy
-                    {
-                        state.apply_permission_resume(data);
-                        state.publish();
-                        Outcome::Completed(None)
-                    } else {
-                        Outcome::Uncertain
-                    }
-                }
-                Err(_) => Outcome::Uncertain,
-            }
+            app_server_settings::update(transport, state, &view, &input, true).await
         }
         _ => Outcome::Rejected("Codex 桌面接口不支持此操作".into()),
     }
@@ -713,3 +610,7 @@ async fn execute_command(
 #[cfg(all(test, unix))]
 #[path = "app_server_stream_tests.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+#[path = "app_server_socket_tests.rs"]
+mod socket_tests;

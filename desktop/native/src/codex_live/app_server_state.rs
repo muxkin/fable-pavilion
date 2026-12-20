@@ -21,8 +21,11 @@ pub(super) struct StreamState<'a> {
     revision: u64,
     state: Value,
     pub(super) updates: &'a watch::Sender<Option<Arc<View>>>,
+    pub(super) standalone: bool,
+    pub(super) closed: bool,
     pub(super) needs_publish: bool,
     pub(super) plan_mode_supported: bool,
+    pub(super) last_settings: Option<Value>,
 }
 
 impl<'a> StreamState<'a> {
@@ -47,15 +50,16 @@ impl<'a> StreamState<'a> {
                 "latestCollaborationMode": {"mode": "default"},
             }),
             updates,
+            standalone: false,
+            closed: false,
             needs_publish: false,
             plan_mode_supported: true,
+            last_settings: None,
         }
     }
 
     pub(super) fn is_idle(&self) -> bool {
-        let pending_empty = self.state["requests"]
-            .as_array()
-            .is_none_or(Vec::is_empty);
+        let pending_empty = self.state["requests"].as_array().is_none_or(Vec::is_empty);
         if !pending_empty {
             return false;
         }
@@ -123,7 +127,7 @@ impl<'a> StreamState<'a> {
         self.state["turns"] = Value::Array(turns);
     }
 
-    pub(super) fn apply_permission_resume(&mut self, data: &Value) {
+    fn apply_permission_resume(&mut self, data: &Value) {
         let settings = self.state["latestThreadSettings"]
             .as_object_mut()
             .expect("latestThreadSettings object");
@@ -157,34 +161,18 @@ impl<'a> StreamState<'a> {
         }
     }
 
-    pub(super) fn apply_settings_change(&mut self, input: &Value, result: &Value) {
-        if !input["model"].is_null() {
-            self.state["latestModel"] = input["model"].clone();
-        }
-        if !input["effort"].is_null() {
-            self.state["latestReasoningEffort"] = input["effort"].clone();
-        }
-        if let Some(tier) = input.get("serviceTier") {
-            self.state["latestThreadSettings"]["serviceTier"] = if tier == "default" {
-                Value::Null
-            } else {
-                tier.clone()
-            };
-        }
-        if let Some(mode) = input["mode"].as_str() {
-            self.state["latestCollaborationMode"] = json!({"mode": mode});
-        }
-        if result["threadSettings"].is_object() {
-            self.apply_thread_settings(&result["threadSettings"]);
-        }
-    }
-
-    fn apply_thread_settings(&mut self, ts: &Value) {
+    pub(super) fn apply_thread_settings(&mut self, ts: &Value) {
+        // Keep the actual event separate from the merged state so an old value
+        // cannot confirm a change omitted from the incoming notification.
+        self.last_settings = Some(ts.clone());
         if !ts["model"].is_null() {
             self.state["latestModel"] = ts["model"].clone();
         }
-        if !ts["reasoningEffort"].is_null() {
-            self.state["latestReasoningEffort"] = ts["reasoningEffort"].clone();
+        if let Some(effort) = ts.get("effort").or_else(|| ts.get("reasoningEffort")) {
+            self.state["latestReasoningEffort"] = effort.clone();
+        }
+        if ts.get("sandboxPolicy").is_some() && ts.get("activePermissionProfile").is_none() {
+            self.state["latestThreadSettings"]["activePermissionProfile"] = Value::Null;
         }
         if ts["collaborationMode"].is_object() {
             self.state["latestCollaborationMode"] = ts["collaborationMode"].clone();
@@ -205,6 +193,13 @@ impl<'a> StreamState<'a> {
             .into_iter()
             .flatten()
             .any(|req| requests::request_id(req).as_deref() == Some(target_id))
+    }
+
+    fn close(&mut self) -> IncomingEffect {
+        // A close can arrive while a command is waiting for its RPC reply.
+        self.closed = true;
+        self.updates.send_replace(None);
+        IncomingEffect::Closed
     }
 
     pub(super) fn handle_incoming(&mut self, msg: Value) -> IncomingEffect {
@@ -253,6 +248,9 @@ impl<'a> StreamState<'a> {
                 IncomingEffect::None
             }
             "thread/status/changed" => {
+                if params["status"]["type"] == "notLoaded" {
+                    return self.close();
+                }
                 if params["status"].is_object() {
                     self.state["threadRuntimeStatus"] = params["status"].clone();
                     return IncomingEffect::Immediate;
@@ -343,25 +341,33 @@ impl<'a> StreamState<'a> {
                 }
                 IncomingEffect::None
             }
-            "thread/closed" | "thread/deleted" => IncomingEffect::Closed,
+            "thread/closed" | "thread/deleted" => self.close(),
             _ => IncomingEffect::None,
         }
     }
 
-    fn upsert_turn(&mut self, incoming: Value) {
+    fn upsert_turn(&mut self, mut incoming: Value) {
         let Some(turn_id) = incoming["id"].as_str().map(str::to_owned) else {
             return;
         };
         let turns = self.state["turns"].as_array_mut().expect("turns array");
         if let Some(existing) = turns.iter_mut().find(|t| t["id"] == turn_id) {
-            let keep_items = incoming["items"].as_array().is_none_or(Vec::is_empty)
-                && existing["items"]
-                    .as_array()
-                    .is_some_and(|items| !items.is_empty());
-            if keep_items {
-                let prev_items = existing["items"].take();
+            // Completion notifications can contain just the final answer.
+            // Only full snapshots own the item list. Older servers also send
+            // empty status-only turns without an itemsView.
+            let partial = match incoming["itemsView"].as_str() {
+                Some("full") => false,
+                Some(_) => true,
+                None => incoming["items"].as_array().is_none_or(Vec::is_empty),
+            };
+            if partial {
+                let summary = std::mem::replace(&mut incoming["items"], existing["items"].take());
                 *existing = incoming;
-                existing["items"] = prev_items;
+                if let Value::Array(items) = summary {
+                    for item in items {
+                        self.upsert_item(&turn_id, item);
+                    }
+                }
             } else {
                 *existing = incoming;
             }
@@ -484,12 +490,20 @@ impl<'a> StreamState<'a> {
     }
 
     pub(super) fn publish(&mut self) {
+        if self.closed {
+            return;
+        }
         self.needs_publish = false;
         self.revision += 1;
         let mut view = project(self.id, &self.state, self.revision, self.epoch);
         view.app_tools = true;
         view.app_server = true;
         view.app_server_live = true;
+        view.thread["controlSource"] = json!(if self.standalone {
+            "standalone"
+        } else {
+            "shared"
+        });
         view.thread["modelSettingControls"]["planMode"] = json!(self.plan_mode_supported);
         view.thread["canSendFileReferences"] = json!(true);
         view.thread["canSteer"] =
@@ -518,4 +532,58 @@ fn normalize_turn(turn: &Value) -> Value {
         normalized["items"] = json!([]);
     }
     normalized
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completion_summaries_preserve_user_inputs_and_update_answers_in_place() {
+        let id = Uuid::new_v4();
+        let (updates, _) = watch::channel(None);
+        let mut state = StreamState::new(id, &updates);
+        let user =
+            |i| json!({"type":"userMessage","id":i,"content":[{"type":"text","text":"same"}]});
+        let answer = |text| json!({"type":"agentMessage","id":"a","text":text});
+        for item in [user("u1"), answer("partial"), user("u2")] {
+            state.handle_incoming(json!({"method":"item/completed",
+                "params":{"threadId":id,"turnId":"t","item":item}}));
+        }
+        let complete = |view, items| {
+            json!({"method":"turn/completed","params":{"threadId":id,
+            "turn":{"id":"t","status":"completed","itemsView":view,"items":items}}})
+        };
+        for view in ["summary", "summary", "notLoaded"] {
+            let items = if view == "summary" {
+                vec![answer("done")]
+            } else {
+                vec![]
+            };
+            state.handle_incoming(complete(view, items));
+            assert_eq!(
+                state.state["turns"][0]["items"],
+                json!([user("u1"), answer("done"), user("u2")])
+            );
+        }
+        state.handle_incoming(complete("full", vec![user("u2")]));
+        assert_eq!(state.state["turns"][0]["items"], json!([user("u2")]));
+    }
+
+    #[test]
+    fn settings_notifications_are_scoped_and_explicit_null_clears_effort() {
+        let id = Uuid::new_v4();
+        let (updates, _) = watch::channel(None);
+        let mut state = StreamState::new(id, &updates);
+        let event = |thread, settings| {
+            json!({"method":"thread/settings/updated",
+            "params":{"threadId":thread,"threadSettings":settings}})
+        };
+        state.handle_incoming(event(Uuid::new_v4(), json!({"effort":"high"})));
+        assert!(state.last_settings.is_none());
+        state.handle_incoming(event(id, json!({"reasoningEffort":"low"})));
+        assert_eq!(state.state["latestReasoningEffort"], "low");
+        state.handle_incoming(event(id, json!({"effort":null,"reasoningEffort":"low"})));
+        assert!(state.state["latestReasoningEffort"].is_null());
+    }
 }

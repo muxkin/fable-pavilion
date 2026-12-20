@@ -842,6 +842,7 @@ try {
           version: manifest.version,
           config: {
             home: modernHome,
+            controlMode: 'delegated',
             socket: process.platform === 'win32'
               ? '\\\\.\\pipe\\agent-space-native-missing-' + crypto.randomUUID()
               : join(directory, 'missing-follower.sock'),

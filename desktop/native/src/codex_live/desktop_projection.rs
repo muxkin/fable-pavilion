@@ -608,7 +608,7 @@ pub(super) fn project_with_history<'a>(
         thread: json!({
             "id": id, "title": state["title"].as_str().unwrap_or("未命名会话"), "cwd": state["cwd"].as_str().unwrap_or(""),
             "updatedAt": state["updatedAt"].as_i64().unwrap_or(0), "revision": revision,
-            "owner": true, "synchronized": true, "runtimeStatus": runtime, "activeTurnId": active, "codexActivity": codex_activity,
+            "controlSource":"follower", "owner": true, "synchronized": true, "runtimeStatus": runtime, "activeTurnId": active, "codexActivity": codex_activity,
             "model": state["latestModel"], "reasoningEffort": state["latestReasoningEffort"],
             "serviceTier": state["latestThreadSettings"]["serviceTier"], "mode": state["latestCollaborationMode"]["mode"].as_str().unwrap_or("default"),
             "pendingRequests": pending.len(), "requests": requests,

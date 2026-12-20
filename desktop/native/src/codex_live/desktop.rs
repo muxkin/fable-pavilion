@@ -3,6 +3,7 @@ use crate::{
     app_tools::AppTools,
     codex::History,
     codex_peer::{Endpoint, Stream},
+    codex_service::ControlMode,
     files::{Attachment, attachment_prompt, message_attachment_text},
     history_media, queue, requests, settings, tool_activity,
 };
@@ -17,14 +18,10 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
-    time::{Instant, sleep, sleep_until, timeout},
+    time::{Instant, sleep_until, timeout},
 };
 use uuid::Uuid;
 
-#[path = "follow_frame.rs"]
-mod follow_frame;
-#[path = "desktop_projection.rs"]
-mod projection;
 #[path = "app_server_state.rs"]
 mod app_server_state;
 #[path = "app_server_stdio.rs"]
@@ -33,16 +30,24 @@ mod app_server_stdio;
 mod app_server_stream;
 #[path = "app_server_tools.rs"]
 mod app_server_tools;
-pub(crate) use app_server_tools::permission_from_resume;
-#[path = "desktop_turn.rs"]
-mod desktop_turn;
+#[path = "follow_frame.rs"]
+mod follow_frame;
+#[path = "desktop_projection.rs"]
+mod projection;
+
+#[path = "control.rs"]
+mod control;
+use control::run_thread;
+
 #[path = "desktop_tools.rs"]
 mod desktop_tools;
+#[path = "desktop_turn.rs"]
+mod desktop_turn;
 #[cfg(test)]
 #[path = "desktop_tests.rs"]
 mod tests;
-pub(crate) use projection::{native_text, native_user_text, ordered};
 use projection::{compatible_state, patch, project};
+pub(crate) use projection::{native_text, native_user_text, ordered};
 
 const MAX_FRAME: usize = 32 * 1024 * 1024;
 // Desktop sends the whole conversation, including embedded tool results, on first follow.
@@ -51,6 +56,7 @@ const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(6);
 
 #[derive(Clone)]
 pub struct Desktop {
+    pub(crate) mode: ControlMode,
     endpoint: Endpoint,
     history: History,
     threads: Arc<Mutex<HashMap<Uuid, Weak<Thread>>>>,
@@ -61,9 +67,15 @@ pub struct Desktop {
 }
 
 impl Desktop {
-    pub fn new(endpoint: Endpoint, history: History, cli: Option<&std::path::Path>) -> Self {
+    pub fn new(
+        endpoint: Endpoint,
+        history: History,
+        cli: Option<&std::path::Path>,
+        mode: ControlMode,
+    ) -> Self {
         let tools = AppTools::new(endpoint.clone());
         Self {
+            mode,
             usage: crate::usage::Usage::new(tools.clone()),
             goals: crate::codex_goal::Goals::new(history.home().to_owned()),
             reply_fork: crate::reply_fork::ReplyFork::new(endpoint.executable(), cli),
@@ -108,15 +120,7 @@ impl Desktop {
         }
         let (commands, inputs) = mpsc::channel(1);
         let (state, view) = watch::channel(None);
-        let task = tokio::spawn(run_thread(
-            self.endpoint.clone(),
-            self.tools.clone(),
-            self.reply_fork.clone(),
-            self.history.clone(),
-            id,
-            inputs,
-            state,
-        ));
+        let task = tokio::spawn(run_thread(self.clone(), id, inputs, state));
         let thread = Arc::new(Thread {
             commands,
             view,
@@ -152,11 +156,12 @@ impl Thread {
         view.reply_turns.contains(turn).then_some(true)
     }
 
-    pub async fn execute(self: &Arc<Self>, kind: Action, request: Uuid) -> Outcome {
+    pub async fn execute(self: &Arc<Self>, kind: Action, request: Uuid, epoch: Uuid) -> Outcome {
         let (reply, result) = oneshot::channel();
         if self
             .commands
             .try_send(Command {
+                epoch,
                 owner: Arc::downgrade(self),
                 kind,
                 request,
@@ -383,58 +388,11 @@ pub(super) fn native_input(text: &str, files: &[Attachment]) -> Result<(Vec<Valu
 }
 
 struct Command {
+    epoch: Uuid,
     owner: Weak<Thread>,
     kind: Action,
     request: Uuid,
     reply: oneshot::Sender<Outcome>,
-}
-
-async fn run_thread(
-    endpoint: Endpoint,
-    tools: AppTools,
-    reply_fork: crate::reply_fork::ReplyFork,
-    history: History,
-    id: Uuid,
-    mut commands: mpsc::Receiver<Command>,
-    updates: watch::Sender<Option<Arc<View>>>,
-) {
-    loop {
-        let result = match endpoint.open().await {
-            Ok(stream) => follow(stream, &history, id, &mut commands, &updates).await,
-            Err(_) => match app_server_stream::try_run(&history, id, &mut commands, &updates).await
-            {
-                Ok(true) => Ok(()),
-                Ok(false) => {
-                    desktop_tools::run(
-                        &endpoint,
-                        &tools,
-                        &reply_fork,
-                        &history,
-                        id,
-                        &mut commands,
-                        &updates,
-                    )
-                    .await
-                }
-                Err(error) => Err(error),
-            },
-        };
-        updates.send_replace(None);
-        if result.is_ok() {
-            return;
-        }
-        let retry = sleep(Duration::from_millis(1250));
-        tokio::pin!(retry);
-        loop {
-            tokio::select! {
-                _ = &mut retry => break,
-                command = commands.recv() => {
-                    let Some(command) = command else { return };
-                    let _ = command.reply.send(Outcome::Rejected("桌面会话暂未同步".into()));
-                }
-            }
-        }
-    }
 }
 
 async fn follow(
@@ -503,6 +461,7 @@ async fn follow(
                     let _ = wire.follow(&follower, false).await;
                     return Ok(());
                 };
+                let Some(command) = command.for_view(updates) else { continue };
                 let current_queue = if matches!(command.kind, Action::Queue { .. }) {
                     read_queue(history, id).await
                 } else { None };
@@ -851,3 +810,6 @@ impl Follower<'_> {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "control_tests.rs"]
+mod control_tests;

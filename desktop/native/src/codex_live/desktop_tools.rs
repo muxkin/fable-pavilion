@@ -1,15 +1,15 @@
 use super::{
-    Action, Command, Outcome, View,
+    Action, Command, ControlMode, Desktop, Outcome, View,
     app_server_stream::{self, StdioHandoff},
     app_server_tools,
+    control::Route,
     desktop_turn::merge_live_turn,
 };
 use crate::{
-    app_tools::{self, AppTools, Tool},
+    app_tools::{self, Tool},
     codex::{History, LiveThreadState},
-    codex_peer::{Endpoint, Stream},
+    codex_peer::Stream,
     files::attachment_prompt,
-    reply_fork::ReplyFork,
     requests::RolloutQuestionScanner,
     settings,
 };
@@ -35,24 +35,41 @@ const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(1200);
 const APP_SERVER_CHECK_INTERVAL: Duration = Duration::from_secs(6);
 const LEGACY_IPC_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
+// A daemon sharing CODEX_HOME may be unrelated to Desktop. Require Desktop's
+// own local thread identity and loaded status before asking the daemon to join.
+pub(super) async fn desktop_loaded(desktop: &Desktop, id: Uuid) -> bool {
+    if !crate::codex_goal::AppServer::available(desktop.history.home()) {
+        return false;
+    }
+    let probe = async {
+        let history = desktop.history.clone();
+        let anchor = tokio::task::spawn_blocking(move || history.anchor(&id.to_string())).await??;
+        let mut stream = desktop.tools.connect(Tool::ReadThread).await?;
+        let activity = read_status(&mut stream, &anchor, id, false).await?;
+        Ok::<_, anyhow::Error>(matches!(activity.status.as_str(), "active" | "idle"))
+    };
+    matches!(timeout(Duration::from_secs(3), probe).await, Ok(Ok(true)))
+}
+
 pub(super) async fn run(
-    endpoint: &Endpoint,
-    tools: &AppTools,
-    reply_fork: &ReplyFork,
-    history: &History,
+    desktop: &Desktop,
     id: Uuid,
     commands: &mut mpsc::Receiver<Command>,
     updates: &watch::Sender<Option<Arc<View>>>,
 ) -> Result<()> {
-    ensure!(
-        tools.refresh().await.can_message(),
-        "Codex 桌面未提供会话消息接口"
-    );
+    let tools = &desktop.tools;
+    let history = &desktop.history;
+    let mode = desktop.mode;
+    let can_delegate = mode == ControlMode::Delegated && tools.refresh().await.can_message();
     let lookup = history.clone();
     let anchor = tokio::task::spawn_blocking(move || lookup.anchor(&id.to_string())).await??;
-    let bundled_cli = reply_fork.cli_path().await;
+    let bundled_cli = if mode == ControlMode::Standalone {
+        desktop.reply_fork.cli_path().await
+    } else {
+        None
+    };
     let mut stream = tools.connect(Tool::ReadThread).await?;
-    let epoch = Uuid::new_v4();
+    let mut epoch = Uuid::new_v4();
     let mut revision = 0;
     let mut next_refresh = tokio::time::Instant::now();
     let mut check_app_server = interval(APP_SERVER_CHECK_INTERVAL);
@@ -63,12 +80,13 @@ pub(super) async fn run(
     check_legacy.reset();
     let question_scanner = Arc::new(Mutex::new(RolloutQuestionScanner::default()));
     let mut previous = None;
-    let mut last_status = String::from("notLoaded");
+    let mut route = Route::Observe;
+    let mut desktop_active = false;
     let mut last_active = false;
     let mut pages = item_pages::ItemPages::default();
     let mut force_refresh = false;
     let mut pending_settings: Option<(String, String, Option<Instant>)> = None;
-    let mut pending_controls: Option<(Value, String, Option<Instant>)> = None;
+    let mut pending_controls: Option<(Value, String)> = None;
     loop {
         tokio::select! {
             _ = sleep_until(next_refresh) => {
@@ -80,7 +98,7 @@ pub(super) async fn run(
                     activity = latest;
                 }
                 pages.expand(tools, &anchor, id, activity.active_turn.as_ref().and(activity.live_turn.as_mut()));
-                last_status = activity.status.clone();
+                desktop_active = matches!(activity.status.as_str(), "idle" | "active");
                 last_active = activity.status == "active";
                 let poll_delay = if last_active || activity.pending {
                     ACTIVE_POLL_INTERVAL
@@ -88,8 +106,11 @@ pub(super) async fn run(
                     IDLE_POLL_INTERVAL
                 };
                 next_refresh = tokio::time::Instant::now() + poll_delay;
-                let local_stdio = bundled_cli.is_some() && activity.status == "notLoaded";
-                if !local_stdio {
+                let selected = Route::select(mode, &activity.status, bundled_cli.is_some(), can_delegate);
+                if route != selected {
+                    route = selected;
+                    epoch = Uuid::new_v4();
+                    pending_settings = None;
                     pending_controls = None;
                 }
                 let store = history.clone();
@@ -97,7 +118,7 @@ pub(super) async fn run(
                 let prior = previous.take();
                 let force = std::mem::take(&mut force_refresh);
                 let active_settings = pending_settings.as_ref().map(|(m, e, _)| (m.clone(), e.clone()));
-                let active_controls = pending_controls.as_ref().map(|(c, _, _)| c.clone());
+                let active_controls = pending_controls.as_ref().map(|(c, _)| c.clone());
                 let (view, stamp, defaults_snapshot) = tokio::task::spawn_blocking(move || {
                     let live_state = store.live_thread_state(id);
                     let defaults = live_state.as_ref().map(|s| s.defaults.clone());
@@ -107,7 +128,7 @@ pub(super) async fn run(
                     let stamp = file_stamp.map(|file| {
                         (
                             activity.clone(),
-                            local_stdio,
+                            route,
                             active_settings.clone(),
                             active_controls.clone(),
                             defaults.clone(),
@@ -122,7 +143,7 @@ pub(super) async fn run(
                             &store,
                             id,
                             activity,
-                            local_stdio,
+                            route,
                             live_state.as_ref(),
                             &mut scanner,
                             active_settings.as_ref(),
@@ -141,15 +162,6 @@ pub(super) async fn run(
                         pending_settings = None;
                     }
                 }
-                if let Some((controls, _, Some(sent_at))) = &pending_controls {
-                    let matched = defaults_snapshot.as_ref().is_some_and(|d| {
-                        app_server_tools::permission_from_resume(d)["permission"]
-                            == controls["permission"]
-                    });
-                    if matched || sent_at.elapsed() >= Duration::from_secs(15) {
-                        pending_controls = None;
-                    }
-                }
                 previous = stamp;
                 let Some(mut view) = view else { continue };
                 view.thread["revision"] = json!(revision);
@@ -165,25 +177,36 @@ pub(super) async fn run(
                     updates.send_replace(Some(Arc::new(view)));
                 }
             }
-            _ = check_app_server.tick() => {
+            _ = check_app_server.tick(), if mode == ControlMode::Desktop && desktop_active => {
                 if app_server_stream::is_thread_loaded(history.home(), id).await {
                     bail!("Codex 共享 App Server 实时通道已就绪");
                 }
             }
-            _ = check_legacy.tick() => {
-                if timeout(Duration::from_millis(750), endpoint.open()).await.is_ok_and(|result| result.is_ok()) {
+            _ = check_legacy.tick(), if mode == ControlMode::Desktop => {
+                if timeout(Duration::from_millis(750), desktop.endpoint.open()).await.is_ok_and(|result| result.is_ok()) {
                     bail!("Codex 实时 IPC 已恢复");
                 }
             }
             command = commands.recv() => {
-                let Some(mut command) = command else { return Ok(()) };
+                let Some(command) = command else { return Ok(()) };
+                let Some(command) = command.for_view(updates) else { continue };
                 let current = updates.borrow().clone().filter(|view| view.epoch == epoch);
-                let try_stdio = matches!(command.kind, Action::Send { .. } | Action::FirstSend { .. })
-                    && bundled_cli.is_some()
-                    && (last_status == "notLoaded" || matches!(command.kind, Action::FirstSend { .. }));
-                if try_stdio && let Some(cli) = bundled_cli.as_deref() {
+                if route == Route::Observe || current.is_none() {
+                    let _ = command.reply.send(Outcome::Rejected("当前仅可查看，未连接可控制此会话的 Codex 服务".into()));
+                    continue;
+                }
+                if route == Route::Standalone && matches!(command.kind, Action::Send { .. } | Action::FirstSend { .. }) {
+                    let Some(cli) = bundled_cli.as_deref() else {
+                        let _ = command.reply.send(Outcome::Rejected("独立执行服务不可用".into()));
+                        continue;
+                    };
+                    if !read_status(&mut stream, &anchor, id, false).await.is_ok_and(|a| a.status == "notLoaded" && a.can_send) {
+                        let _ = command.reply.send(Outcome::Rejected("会话状态已变化，未启动独立执行".into()));
+                        next_refresh = tokio::time::Instant::now();
+                        continue;
+                    }
                     let staged_settings = pending_settings.as_ref().map(|(m, e, _)| (m.clone(), e.clone()));
-                    let staged_permission = pending_controls.as_ref().map(|(_, perm, _)| perm.clone());
+                    let staged_permission = pending_controls.as_ref().map(|(_, perm)| perm.clone());
                     match app_server_stream::run_stdio(
                         cli,
                         history,
@@ -199,15 +222,26 @@ pub(super) async fn run(
                         StdioHandoff::Completed => {
                             pending_settings = None;
                             pending_controls = None;
+                            epoch = Uuid::new_v4();
+                            updates.send_replace(None);
                             previous = None;
                             force_refresh = true;
                             next_refresh = tokio::time::Instant::now();
                             continue;
                         }
-                        StdioHandoff::WriterLocked(returned) | StdioHandoff::Failed(returned) => {
-                            command = returned;
+                        StdioHandoff::WriterLocked(returned) => {
+                            let _ = returned.reply.send(Outcome::Rejected("会话已有其他写入进程，消息未发送".into()));
+                        }
+                        StdioHandoff::Failed(returned) => {
+                            let _ = returned.reply.send(Outcome::Rejected("无法建立独立执行连接，消息未发送".into()));
                         }
                     }
+                    next_refresh = tokio::time::Instant::now();
+                    continue;
+                }
+                if route != Route::Delegate && !matches!(command.kind, Action::Permission { .. } | Action::Settings { .. }) {
+                    let _ = command.reply.send(Outcome::Rejected("当前模式无法通过桌面工具代发".into()));
+                    continue;
                 }
                 let outcome = match current.as_deref() {
                     Some(view) => execute_desktop_tools(
@@ -292,8 +326,7 @@ async fn read_status(
         .as_ref()
         .and_then(|turn| turn["id"].as_str())
         .filter(|turn| {
-            (1..=200).contains(&turn.encode_utf16().count())
-                && !turn.chars().any(char::is_control)
+            (1..=200).contains(&turn.encode_utf16().count()) && !turn.chars().any(char::is_control)
         })
         .map(str::to_owned);
     Ok(Activity {
@@ -337,7 +370,7 @@ fn read_view(
     history: &History,
     id: Uuid,
     activity: Activity,
-    local_stdio: bool,
+    route: Route,
     live_state: Option<&LiveThreadState>,
     scanner: &mut RolloutQuestionScanner,
     pending_settings: Option<&(String, String)>,
@@ -372,33 +405,41 @@ fn read_view(
     if let Some(live_turn) = activity.live_turn.as_ref() {
         merge_live_turn(id, epoch, live_turn, &mut messages);
     }
+    let local_stdio = route == Route::Standalone;
+    let delegated = route == Route::Delegate;
+    let requests = if delegated { requests } else { Vec::new() };
     let owner = local_stdio || !requests.is_empty();
+    thread["controlSource"] = json!(match route {
+        Route::Observe => "observe",
+        Route::Delegate => "delegated",
+        Route::Standalone => "standalone",
+    });
     thread["owner"] = json!(owner);
     thread["synchronized"] = json!(true);
     thread["runtimeStatus"] = json!(activity.status);
-    thread["canSend"] = json!(activity.can_send);
-    thread["canSteer"] = json!(activity.can_steer());
+    thread["canSend"] = json!(route != Route::Observe && activity.can_send);
+    thread["canSteer"] = json!(delegated && activity.can_steer());
     thread["activeTurnId"] = json!(activity.active_turn);
-    thread["canResumeForSend"] = json!(activity.can_send);
+    thread["canResumeForSend"] = json!(route != Route::Observe && activity.can_send);
     thread["textOnlySend"] = json!(!local_stdio);
     thread["modelSettingControls"] = json!({"planMode":false,"serviceTier":false});
-    thread["canSendFileReferences"] = json!(true);
+    thread["canSendFileReferences"] = json!(route != Route::Observe);
     thread["pendingRequests"] = json!(usize::from(activity.pending));
     thread["requests"] = json!(requests);
     thread["canInterrupt"] = json!(false);
     if thread.get("mode").is_none_or(Value::is_null) {
         thread["mode"] = json!("default");
     }
-    if thread.get("model").is_none() {
+    if route == Route::Observe || thread.get("model").is_none() {
         thread["model"] = Value::Null;
     }
-    if thread.get("reasoningEffort").is_none() {
+    if route == Route::Observe || thread.get("reasoningEffort").is_none() {
         thread["reasoningEffort"] = Value::Null;
     }
     if let Some((model, effort)) = pending_settings {
         thread["model"] = json!(model);
         thread["reasoningEffort"] = json!(effort);
-    } else if let Some(defaults) = defaults {
+    } else if route != Route::Observe && let Some(defaults) = defaults {
         if let Some(model) = defaults["model"].as_str() {
             thread["model"] = json!(model);
         }
@@ -406,21 +447,24 @@ fn read_view(
             thread["reasoningEffort"] = json!(effort);
         }
     }
-    let controls = if local_stdio {
-        pending_controls.cloned()
+    thread["controls"] = if local_stdio {
+        pending_controls.cloned().unwrap_or_else(|| {
+            let mut controls = defaults
+                .map(app_server_tools::permission_from_resume)
+                .unwrap_or_else(|| settings::permission(&Value::Null));
+            controls["permissionDescription"] = json!(format!(
+                "独立执行，已保存的设置为{}",
+                controls["permissionDescription"].as_str().unwrap_or("未知")
+            ));
+            controls
+        })
     } else {
-        None
-    }
-    .unwrap_or_else(|| {
-        defaults
-            .map(app_server_tools::permission_from_resume)
-            .unwrap_or_else(|| settings::permission(&Value::Null))
-    });
-    thread["controls"] = controls;
-    if activity.pending {
-        thread["reason"] = json!(
-            "电脑上的 Codex 桌面正在等待审批或交互确认，请先在本机处理（从本软件发起的新会话或桌面未占用的会话支持远程审批）。"
-        );
+        settings::unconfirmed_permission(delegated)
+    };
+    if route == Route::Observe {
+        thread["reason"] = json!("仅可查看。未连接此会话的原生控制通道，请在 Codex 桌面操作。");
+    } else if activity.pending {
+        thread["reason"] = json!("Codex 正在等待审批或交互确认，请在桌面处理。");
     } else if !activity.can_send && !activity.can_steer() {
         thread["reason"] = json!("请等待 Codex 当前操作结束，或在本机查看会话状态。");
     }
@@ -451,12 +495,12 @@ async fn execute_desktop_tools(
     request: Uuid,
     action: Action,
     pending_settings: &mut Option<(String, String, Option<Instant>)>,
-    pending_controls: &mut Option<(Value, String, Option<Instant>)>,
+    pending_controls: &mut Option<(Value, String)>,
 ) -> Outcome {
     match action {
         Action::Permission { input } => {
             if !view.app_server {
-                return Outcome::Rejected("该会话当前由 Codex 桌面占用，请在桌面端修改权限".into());
+                return Outcome::Rejected("工具代发不支持修改桌面权限".into());
             }
             if settings::permission_request(view, &input).is_err() {
                 return Outcome::Rejected("会话权限已变化，请重新打开权限面板".into());
@@ -474,7 +518,7 @@ async fn execute_desktop_tools(
                 "approvalPolicy": approval_policy,
                 "approvalsReviewer": "user",
             }));
-            *pending_controls = Some((controls, permission_id.to_owned(), None));
+            *pending_controls = Some((controls, permission_id.to_owned()));
             Outcome::Completed(None)
         }
         Action::Settings { input } => {
@@ -506,9 +550,7 @@ async fn execute_desktop_tools(
         }
         Action::Send { text, files, tools } => {
             if !tools.is_empty() {
-                return Outcome::Rejected(
-                    "该会话当前由 Codex 桌面占用，暂不支持随此消息发送技能或插件".into(),
-                );
+                return Outcome::Rejected("工具代发不支持随消息发送技能或插件".into());
             }
             if view.thread["canSend"] != true {
                 return Outcome::Rejected("当前 Codex 会话暂不可发送".into());
@@ -528,9 +570,6 @@ async fn execute_desktop_tools(
             if matches!(outcome, Outcome::Completed(_)) {
                 let now = Instant::now();
                 if let Some((_, _, sent_at)) = pending_settings {
-                    *sent_at = Some(now);
-                }
-                if let Some((_, _, sent_at)) = pending_controls {
                     *sent_at = Some(now);
                 }
             }

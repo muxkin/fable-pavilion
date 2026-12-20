@@ -1,5 +1,5 @@
 #[cfg(test)]
-use super::super::{Outcome, View};
+use super::super::Outcome;
 #[cfg(test)]
 use super::native_input;
 #[cfg(test)]
@@ -135,62 +135,6 @@ pub(super) async fn probe(home: &Path, id: Uuid) -> Option<SessionInfo> {
     })
     .await;
     result.ok().and_then(Result::ok)
-}
-
-#[cfg(test)]
-pub(super) async fn set_permission(
-    home: &Path,
-    id: Uuid,
-    view: &View,
-    input: &Value,
-) -> (Outcome, Option<Value>) {
-    if settings::permission_request(view, input).is_err() {
-        return (
-            Outcome::Rejected("会话权限已变化，请重新打开权限面板".into()),
-            None,
-        );
-    }
-    let Some(permission_id) = input["value"].as_str() else {
-        return (Outcome::Rejected("权限选项无效".into()), None);
-    };
-    let Some((sandbox_mode, sandbox_type, approval_policy)) = permission_wire(permission_id) else {
-        return (Outcome::Rejected("权限选项无效".into()), None);
-    };
-    let mut sent = false;
-    let result = timeout(Duration::from_secs(8), async {
-        let mut server = AppServer::connect(home).await?;
-        sent = true;
-        let reply = server
-            .request(
-                "thread/resume",
-                json!({
-                    "threadId": id,
-                    "excludeTurns": true,
-                    "sandbox": sandbox_mode,
-                    "approvalPolicy": approval_policy,
-                    "approvalsReviewer": "user",
-                }),
-            )
-            .await?;
-        if reply["error"]["code"].as_i64().is_some() {
-            return Ok::<_, anyhow::Error>((
-                Outcome::Rejected("Codex 拒绝更新会话权限，请刷新后重试".into()),
-                None,
-            ));
-        }
-        let data = &reply["result"];
-        if data["sandbox"]["type"] == sandbox_type && data["approvalPolicy"] == approval_policy {
-            Ok((Outcome::Completed(None), Some(permission_from_resume(data))))
-        } else {
-            Ok((Outcome::Uncertain, None))
-        }
-    })
-    .await;
-    match result {
-        Ok(Ok(outcome)) => outcome,
-        _ if sent => (Outcome::Uncertain, None),
-        _ => (Outcome::Rejected("无法连接本机 Codex 会话服务".into()), None),
-    }
 }
 
 #[cfg(test)]
@@ -449,8 +393,6 @@ mod tests {
         let recorded = Arc::new(Mutex::new(Vec::<Value>::new()));
         let recorded_server = recorded.clone();
         let server = tokio::spawn(async move {
-            let mut sandbox_type = "workspaceWrite".to_owned();
-            let mut approval_policy = "on-request".to_owned();
             while let Ok((stream, _)) = listener.accept().await {
                 let Ok(mut ws) = accept_async(stream).await else {
                     continue;
@@ -477,22 +419,11 @@ mod tests {
                             "result": {"data": [thread]},
                         }),
                         "thread/resume" => {
-                            if let Some(mode) = params["sandbox"].as_str() {
-                                sandbox_type = match mode {
-                                    "read-only" => "readOnly",
-                                    "danger-full-access" => "dangerFullAccess",
-                                    _ => "workspaceWrite",
-                                }
-                                .to_owned();
-                            }
-                            if let Some(policy) = params["approvalPolicy"].as_str() {
-                                approval_policy = policy.to_owned();
-                            }
                             json!({
                                 "id": id,
                                 "result": {
-                                    "sandbox": {"type": sandbox_type},
-                                    "approvalPolicy": approval_policy,
+                                    "sandbox": {"type":"workspaceWrite"},
+                                    "approvalPolicy":"on-request",
                                     "approvalsReviewer": "user",
                                     "disabledPluginIds": ["blocked@local"],
                                     "model": "gpt-5.4",
@@ -529,35 +460,6 @@ mod tests {
         assert_eq!(info.disabled_plugins, vec!["blocked@local"]);
         assert_eq!(info.model.as_deref(), Some("gpt-5.4"));
         assert_eq!(info.effort.as_deref(), Some("high"));
-
-        let view = View {
-            thread: json!({"id": thread, "controls": info.controls}),
-            messages: Vec::new(),
-            epoch: Uuid::new_v4(),
-            app_tools: true,
-            app_server: true,
-            app_server_live: false,
-            turns: Vec::new(),
-            native_goal: None,
-            expanded: Default::default(),
-            activities: Default::default(),
-            pending: Default::default(),
-            inline: Default::default(),
-            reply_turns: Default::default(),
-            disabled_plugins: info.disabled_plugins,
-        };
-        let change = json!({
-            "action": "permission",
-            "value": ":read-only",
-            "expected": ":workspace",
-            "expectedRevision": view.thread["controls"]["permissionRevision"],
-        });
-        assert!(matches!(
-            set_permission(&home, thread, &view, &change).await,
-            (Outcome::Completed(None), Some(_))
-        ));
-        let updated = probe(&home, thread).await.expect("probe after change");
-        assert_eq!(updated.controls["permission"], ":read-only");
 
         let tools = vec![
             json!({"type": "skill", "name": "demo-skill", "path": "/tmp/SKILL.md"}),

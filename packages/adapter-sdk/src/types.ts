@@ -135,6 +135,7 @@ export interface ModelSettingControls {
   serviceTier: boolean;
 }
 export interface ThreadView extends ThreadSummary {
+  controlSource?: 'follower' | 'shared' | 'observe' | 'delegated' | 'standalone';
   modelSettingControls?: ModelSettingControls;
   historyUnavailable?: boolean;
   historyTrajectoryId?: string;

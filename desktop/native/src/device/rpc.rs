@@ -990,7 +990,11 @@ impl DeviceSession {
             let db = self.db.clone();
             let connector = connector.clone();
             let backend = backend.to_owned();
-            change.prepare_images(connector.has_creation_tools());
+            if connector.standalone() {
+                change.require_separate_first_turn();
+            } else {
+                change.prepare_images(connector.has_creation_tools());
+            }
             let first = change.first_turn();
             let activity = self.activity.clone();
             tokio::spawn(async move {

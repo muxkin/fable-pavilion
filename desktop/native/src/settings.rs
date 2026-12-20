@@ -23,6 +23,36 @@ pub fn controls(state: Value, live: bool) -> Value {
 }
 
 #[cfg(feature = "official-plugins")]
+pub(crate) fn unconfirmed_permission(delegated: bool) -> Value {
+    let mut state = permission(&Value::Null);
+    state["permissionDescription"] = json!(if delegated {
+        "由桌面工具代发，无法读取或指定桌面输入框的权限。"
+    } else {
+        "当前未同步桌面权限。"
+    });
+    state
+}
+
+#[cfg(feature = "official-plugins")]
+pub(crate) fn view_controls(view: Option<&View>) -> Value {
+    let writable = view.is_some_and(View::supports_controls);
+    let delegated = view.is_some_and(|v| v.thread["controlSource"] == "delegated");
+    let state = view
+        .filter(|_| writable)
+        .map(|v| v.thread["controls"].clone())
+        .unwrap_or_else(|| unconfirmed_permission(delegated));
+    let mut result = controls(state, writable);
+    if !writable {
+        result["permissionUnavailableReason"] = json!(if delegated {
+            "请在 Codex 桌面确认实际执行权限。"
+        } else {
+            "原生控制连接恢复后可修改权限。"
+        });
+    }
+    result
+}
+
+#[cfg(feature = "official-plugins")]
 pub fn permission(settings: &Value) -> Value {
     let profile = settings["activePermissionProfile"]["id"].as_str();
     let sandbox = settings["sandboxPolicy"]["type"].as_str();

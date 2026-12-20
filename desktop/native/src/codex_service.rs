@@ -26,8 +26,22 @@ use std::{
 #[cfg(feature = "official-plugins")]
 use uuid::Uuid;
 
+/// Instance policy, never selected by a remote request or a connection failure.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ControlMode {
+    #[default]
+    Desktop,
+    /// The host explicitly designates its local App Server as the session owner.
+    Shared,
+    Delegated,
+    Standalone,
+}
+
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 pub(crate) struct Availability {
+    #[serde(default)]
+    pub control_mode: ControlMode,
     pub history: bool,
     pub desktop: bool,
     #[serde(default)]
@@ -53,6 +67,8 @@ pub(crate) struct Availability {
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub(crate) struct Options {
+    #[serde(default)]
+    pub control_mode: ControlMode,
     pub home: Option<PathBuf>,
     pub root: Option<PathBuf>,
     pub socket: Option<PathBuf>,
@@ -112,8 +128,14 @@ impl Local {
                 named,
             )
         };
-        let desktop = endpoint
-            .map(|endpoint| Desktop::new(endpoint, history.clone(), options.cli.as_deref()));
+        let desktop = endpoint.map(|endpoint| {
+            Desktop::new(
+                endpoint,
+                history.clone(),
+                options.cli.as_deref(),
+                options.control_mode,
+            )
+        });
         Ok(Self {
             history,
             desktop,
@@ -136,15 +158,23 @@ impl Local {
             .desktop
             .as_ref()
             .is_some_and(|desktop| desktop.reply_fork.supports_blank());
+        let control_mode = self.desktop.as_ref().map(|d| d.mode).unwrap_or_default();
+        let delegated = control_mode == ControlMode::Delegated && catalog.can_message();
+        let standalone = control_mode == ControlMode::Standalone
+            && bundled_app_server
+            && catalog.has(Tool::ReadThread);
+        let create =
+            (delegated && catalog.can_create()) || (standalone && catalog.has(Tool::Projects));
         Availability {
+            control_mode,
             history: true,
             desktop: self.desktop.is_some(),
             ipc_online,
-            app_tool_messages: catalog.can_message(),
+            app_tool_messages: delegated,
             open: catalog.has(Tool::Open),
-            create: catalog.can_create(),
-            create_attachments: catalog.can_create(),
-            create_tools: catalog.can_create() && catalog.has(Tool::Open) && bundled_app_server,
+            create,
+            create_attachments: create,
+            create_tools: standalone && create,
             bundled_app_server,
             rename: catalog.has(Tool::Rename),
             fork: catalog.has(Tool::Fork),
@@ -304,35 +334,8 @@ impl Local {
             "controls.read" => {
                 let id = params["id"].as_str().context("会话 ID 无效")?;
                 let live_view = live.and_then(|live| live.view.borrow().clone());
-                let desktop_owned = live_view
-                    .as_ref()
-                    .is_some_and(|view| view.app_tools && !view.app_server);
-                let writable_view = live_view
-                    .as_ref()
-                    .filter(|view| !view.app_tools || view.app_server);
-                let live_state = live_view
-                    .as_ref()
-                    .map(|view| view.thread["controls"].clone())
-                    .filter(|controls| !controls["permission"].is_null());
-                let state = if let Some(state) = live_state {
-                    state
-                } else if let Ok(thread) = Uuid::parse_str(id) {
-                    let history = self.history.clone();
-                    tokio::task::spawn_blocking(move || {
-                        history
-                            .thread_session_defaults(thread)
-                            .map(|defaults| crate::codex_live::permission_from_resume(&defaults))
-                            .unwrap_or_else(|| settings::permission(&Value::Null))
-                    })
-                    .await?
-                } else {
-                    settings::permission(&Value::Null)
-                };
-                let mut controls = settings::controls(state, writable_view.is_some());
-                if desktop_owned {
-                    controls["permissionUnavailableReason"] =
-                        json!("该会话当前由 Codex 桌面占用，请在电脑上的 Codex 桌面修改权限。");
-                }
+                let writable_view = live_view.as_ref().filter(|view| view.supports_controls());
+                let mut controls = settings::view_controls(live_view.as_deref());
                 if let (Some(desktop), Some(view), Ok(thread)) =
                     (&self.desktop, writable_view, Uuid::parse_str(id))
                 {
@@ -461,6 +464,18 @@ impl Local {
         let Some(desktop) = &self.desktop else {
             return Outcome::Rejected("尚未连接 Codex".into());
         };
+        if matches!(change, conversations::Change::Create { .. }) {
+            let allowed = match desktop.mode {
+                ControlMode::Desktop | ControlMode::Shared => false,
+                ControlMode::Delegated => !change.separate_first_turn(),
+                ControlMode::Standalone => change.separate_first_turn(),
+            };
+            if !allowed {
+                return Outcome::Rejected(
+                    "当前控制模式不支持这种首发方式，请在 Codex 桌面新建会话".into(),
+                );
+            }
+        }
         let result = change
             .execute(desktop.clone(), self.history.clone(), thread, live, request)
             .await;
@@ -474,12 +489,16 @@ impl Local {
         &self,
         thread: Uuid,
         live: Option<&Arc<Thread>>,
+        epoch: Uuid,
         request: Uuid,
         action: Action,
     ) -> Outcome {
         let Some(live) = live else {
             return Outcome::Rejected("请先打开会话".into());
         };
+        if live.view.borrow().as_ref().map(|v| v.epoch) != Some(epoch) {
+            return Outcome::Rejected("会话连接已变化，请确认状态后重试".into());
+        }
         if let Action::Goal { change } = action {
             let Some(desktop) = &self.desktop else {
                 return Outcome::Rejected("尚未连接 Codex".into());
@@ -506,7 +525,7 @@ impl Local {
         let first = matches!(action, Action::FirstSend { .. });
         let sending = first || matches!(action, Action::Send { .. });
         let before = follower();
-        let outcome = live.execute(action, request).await;
+        let outcome = live.execute(action, request, epoch).await;
         if sending
             && let Outcome::Accepted(turn) = &outcome
             && (first || before.is_none() || before != follower())

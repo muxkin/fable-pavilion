@@ -187,6 +187,12 @@ impl Request {
 }
 
 impl Change {
+    pub(crate) fn require_separate_first_turn(&mut self) {
+        if let Self::Create { prefer_blank, .. } = self {
+            *prefer_blank = true;
+        }
+    }
+
     // Only a native image needs typed input when a text-only attachment
     // reference would otherwise suffice. This choice is not part of the user's
     // operation fingerprint. Keep the wire flag for older plugin versions.
@@ -264,8 +270,10 @@ impl Change {
             {
                 return Outcome::Completed(None);
             }
-            if !desktop.ipc_available().await {
-                return if desktop.tools.refresh().await.can_message() {
+            if desktop.mode != crate::codex_service::ControlMode::Desktop
+                || !desktop.ipc_available().await
+            {
+                return if desktop.tools.refresh().await.has(Tool::ReadThread) {
                     wait_for_open(live).await
                 } else {
                     Outcome::Rejected("本机 Codex 桌面未提供可用的会话连接".into())
@@ -350,8 +358,10 @@ impl Change {
                     }
                 }
                 if separate_first_turn {
-                    if !desktop.reply_fork.supports_blank() || !tools.catalog().has(Tool::Open) {
-                        return Outcome::Rejected("此 Codex 桌面版本暂不支持自定义文件夹或新会话工具".into());
+                    if !desktop.reply_fork.supports_blank() {
+                        return Outcome::Rejected(
+                            "此 Codex 桌面版本暂不支持自定义文件夹或新会话工具".into(),
+                        );
                     }
                     let (mut cwd, mut resolved_project_id) = if let Some(raw_path) = &project_path {
                         let candidate = PathBuf::from(raw_path);

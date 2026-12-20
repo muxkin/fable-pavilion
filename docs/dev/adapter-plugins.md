@@ -29,7 +29,8 @@
     "config": {
       "home": "/absolute/path/to/codex-home",
       "socket": "/absolute/path/to/codex.sock",
-      "appTools": "/absolute/path/to/app-tools.sock"
+      "appTools": "/absolute/path/to/app-tools.sock",
+      "controlMode": "desktop"
     },
     "secrets": {}
   },
@@ -121,12 +122,35 @@ agent-space-native --adapter result <REQUEST_ID>
 
 插件管理页通过官方 Codex 插件的 `codex/refresh` 请求查询默认实例及命名实例的连接状态。传入 `checkConnection: true` 时，插件检查当前可用的桌面 IPC、桌面工具或共享 App Server，返回 `{ connected }`。会话能否发送消息，仍由该会话的实时能力决定。
 
-普通新会话使用桌面工具 `create_thread` 一次提交目标和首条消息。插件从 `list_projects` 解析本机项目的桌面 ID，普通附件作为文件引用随提示发送。跟随 IPC 的连接状态只影响后续控制。网关和插件共用首发规则，只有显式选择技能、插件、自定义目录或需要原生图片输入时才分开创建与发送。此时 App Server 接收工作目录和可用的原生项目 ID，桌面侧栏可能仍显示为未分类。插件不在创建后自动移动会话，创建回执不明确时也不会切换通道重发。
+### Codex 会话控制模式
 
-原有实时跟随通道不可用时，Codex 插件按以下顺序协同工作（无需将 Codex 桌面切换为共享 daemon 模式）：
-- 若同账号 `CODEX_HOME` 下的共享 App Server 控制套接字已加载目标会话，插件建立持久 WebSocket 实时订阅，直接接收增量消息、状态变更与命令/文件/权限/提问/表单交互请求并回传审批结果。
-- 否则在默认桌面模式下，为分开创建的会话发送首条消息或向桌面未占用的会话（`notLoaded`）发送消息时，插件按需拉起同版本内置 `codex app-server --listen stdio://` 子进程，通过 `thread/resume`、`turn/start`、`turn/steer`、`turn/interrupt` 和 `thread/settings/update` 提供实时流式输出与完整双向命令/文件/权限/提问/表单审批；回合结束并空闲片刻后自动退出子进程释放 `thread-writer-locks`，避免与 Codex 桌面争用写锁。
-- 若目标会话正由 Codex 桌面私有进程占用（返回写锁冲突或处于已加载活跃态），插件回退至桌面工具 `read_thread`（叠加当前活跃回合的实时增量条目）和 `send_message_to_thread`，并以自适应轮询与增量 rollout 扫描保持同步；历史会话通过 `canResumeForSend` 声明可供发送，运行中追加沿用 `turn.steer` 并在提交前复核会话标识、目标回合和待处理交互。工作台沿用稳定请求 ID 记录操作结果。
+在各实例的 `config.controlMode` 中指定模式。默认实例还可用 `POCKET_NATIVE_CODEX_CONTROL_MODE` 覆盖该配置。未配置时使用 `desktop`，不接受未知值。切换配置后重启适配器。远程消息不能改变模式。
+
+| 模式 | 已有会话 | 新会话 |
+| --- | --- | --- |
+| `desktop` | 使用桌面 IPC 跟随会话持有者。IPC 不可用时，只有桌面 `read_thread` 确认本机目标处于 `active` 或 `idle`，并且共享 App Server 的 `thread/loaded/list` 包含同一 ID，才尝试加入。核对 `thread/resume` 响应后，通过同一连接处理输入、设置、实时事件和审批 | 在 Codex 桌面新建。工作台不会用工具代发首条消息 |
+| `shared` | 信任本机所选 Codex 主目录的共享 App Server。只加入该服务已加载且本机历史可见的会话。无需桌面工具确认，桌面未运行时也可能控制该服务中的会话 | 在连接同一服务的桌面新建并打开 |
+| `delegated` | 通过桌面 `send_message_to_thread` 代发，支持文本和文件引用。消息可能带有 ChatGPT 来源标签，无法读取或指定桌面输入框的权限 | 使用 `list_projects` 取得桌面项目 ID，`create_thread` 一次提交项目和首条消息。回执不明确时不重发 |
+| `standalone` | 桌面报告 `notLoaded` 时，发送前复核状态并启动内置 `codex app-server --listen stdio://`。写锁冲突、连接失败或指定权限未获确认时拒绝发送 | 独立创建空会话，再提交原生首条输入。支持技能、插件、自定义目录和原生图片。桌面侧栏可能显示未分类 |
+
+默认模式下，桌面 IPC 不可用且桌面和共享服务没有同时确认目标时，工作台可通过桌面工具读取消息和活动状态。此时没有发送、追加、审批或权限修改能力。独立模式遇到已加载的桌面会话时也只提供查看。两种情况都不会调用代发工具。数据库中的历史权限不代表桌面输入框的当前选择。
+
+#### Linux 共享服务接入
+
+仅在确认桌面和适配器要使用同一个本机服务时选择 `shared`。插件校验 Unix 套接字归属和权限、握手返回的 Codex 主目录、`thread/loaded/list` 和 `thread/resume` 返回的会话 ID 与状态。连接不可用时仅提供历史，无法借此接管私有 stdio 进程中的会话。服务已加载某个会话并不能证明桌面当前打开了它。
+
+在支持该启动参数的 Linux 版 ChatGPT Desktop 上，先保存工作并完全退出桌面。确认本机服务已启动，使用同一用户和同一 `CODEX_HOME` 启动桌面。以下示例使用默认的本机套接字路径。
+
+```sh
+socket="${CODEX_HOME:-$HOME/.codex}/app-server-control/app-server-control.sock"
+test -S "$socket" && CODEX_APP_SERVER_WS_URL="ws+unix://localhost${socket}:/rpc" chatgpt
+```
+
+若套接字不存在，可先查看 `codex app-server daemon version`，在支持此命令的版本上按需运行 `codex app-server daemon start`。适配器配置为 `shared` 后，在桌面打开目标会话，核对工作台的 `controlSource` 和双方的权限。仅设置 `CODEX_APP_SERVER_USE_LOCAL_DAEMON=1` 不能证明桌面已连接该服务。上面的 URL 是桌面实现细节，升级后需复核。恢复原配置时完全退出桌面，去掉 URL 覆盖，适配器切回 `desktop`，分别重新启动。
+
+共享连接通过 `turn/start`、`turn/steer`、`turn/interrupt` 控制任务。`thread/settings/update` 的空响应仅表示已受理，插件还要核对同一会话的设置回显或 `thread/settings/updated` 通知。权限变更不通过恢复会话模拟。回合结束时，`itemsView: "summary"` 可以只包含最终答复，`notLoaded` 可以没有条目。插件按原生条目 ID 合并增量，保留用户输入与工具顺序，完整快照才替换已有列表。旧版无标记的非空列表沿用完整快照语义。
+
+会话快照的 `controlSource` 标记来源，取值为 `follower`、`shared`、`observe`、`delegated` 或 `standalone`。网关通过 `codex/execute` 传递快照的 `epoch`，连接更换后拒绝旧请求。旧插件未在 `codex/refresh` 的 `availability.control_mode` 中声明模式时，新网关只使用历史读取能力。
 
 插件启动的 stdio 子进程在回合运行或等待审批时独立于页面订阅。切换会话、关闭工作台或网络断开后，重新订阅同一会话可以接回原进程。子进程退出前，插件会推迟维护更新。
 
@@ -142,7 +166,7 @@ Codex 原生插件通过当前实例的 App Server `model/list` 获取模型、�
 
 插件以只读方式从 `.codex-global-state.sqlite` 的全局设置中读取项目关联和桌面跟随连接的队列快照。仅在该数据库不存在时读取旧版 `.codex-global-state.json`。数据库读取失败或队列格式无效时，插件不会用旧快照覆盖当前队列。
 
-工作台通过状态和会话快照中的 `modelSettingControls.planMode` 与 `modelSettingControls.serviceTier` 判断能否切换计划模式或服务档位。会话快照优先。Codex 实时 App Server 和桌面 follower 可以提供这两项，轮询接口仅支持模型与推理强度。旧版 App Server 仅支持恢复会话时，插件会核对模型设置回执，并关闭该会话的计划模式切换。
+工作台通过状态和会话快照中的 `modelSettingControls.planMode` 与 `modelSettingControls.serviceTier` 判断能否切换计划模式或服务档位。会话快照优先。Codex 实时 App Server 和桌面 follower 可以提供这两项，桌面工具代发无法修改桌面原生设置。旧版 App Server 仅支持恢复会话时，插件会核对模型设置回执，并关闭该会话的计划模式切换。
 
 ### Codex 长期目标
 

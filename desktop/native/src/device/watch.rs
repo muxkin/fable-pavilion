@@ -103,6 +103,8 @@ impl DeviceSession {
                 let status = self.last_status.get(backend);
                 let reason = if history_unavailable {
                     "历史记录暂时无法读取。请在电脑的 Codex 桌面打开此会话。"
+                } else if self.backends.codex.get(backend).is_some_and(|c| c.shared()) {
+                    "仅可查看。请确认 Codex 桌面已连接共享服务，并在桌面打开此会话。"
                 } else if status.is_some_and(|status| status["capabilities"]["openThread"] == true)
                 {
                     "已加载历史。选择「继续此会话」连接桌面。"

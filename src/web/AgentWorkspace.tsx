@@ -1490,7 +1490,7 @@ export default tsxComponent(function AgentWorkspace(_props: {
     const canEdit =
       canCompose ||
       canOpenForSend ||
-      (textOnlySend && stream) ||
+      (textOnlySend && stream && view?.controlSource !== 'observe') ||
       (!!view &&
         ((!view.synchronized && !view.reason && status?.writesEnabled !== false) ||
           (!!outgoingOperation && view.owner && !!status?.writesEnabled)));
@@ -1498,7 +1498,9 @@ export default tsxComponent(function AgentWorkspace(_props: {
       openingActivity ||
       sendPreparationError.value ||
       (!canCompose && !canOpenForSend && view?.reason) ||
-      (unsupportedSendDraft && (fileReferences ? fileReferenceExtrasHint : textOnlySendHint));
+      (unsupportedSendDraft && (fileReferences ? fileReferenceExtrasHint : textOnlySendHint)) ||
+      (view?.controlSource === 'delegated' && '由桌面工具代发，无法同步桌面输入框的权限。') ||
+      (view?.controlSource === 'standalone' && '由独立的 Codex 服务执行，权限与桌面分开设置。');
     const latestMessageAt = messages.reduce((max, m) => Math.max(max, m.createdAt ?? 0), 0);
     const staleFailedDelivery =
       !!delivery &&

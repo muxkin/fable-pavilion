@@ -145,7 +145,7 @@ export async function testCodexLive(
   options: CodexLiveOptions,
 ) {
   const { origin, hostPeerId, stateDir, directory, threadId, legacyId, codexPackage, forkCli, testStorage, queue, goalFixture } = options;
-  const { FORK, FORK_REPLY, CREATED } = CODEX_SMOKE_IDS;
+  const { FORK, FORK_REPLY } = CODEX_SMOKE_IDS;
   let view: any;
   let update: any;
   const unsubscribe = session.onEvent((event) => {
@@ -284,10 +284,12 @@ export async function testCodexLive(
         thinking: 'high',
       },
       'new',
+      'rejected',
     );
     await session.rpc(created.request);
-    assert.equal(created.operation.resultThreadId, CREATED);
-    assert.equal(ipc.actions.filter((name) => name === 'create_thread').length, 1);
+    assert.equal(created.operation.resultThreadId, undefined);
+    assert.equal(ipc.actions.filter((name) => name === 'create_thread').length, 0,
+      'Desktop mode must not delegate the first message');
     assert.equal(
       (await submit('fork', { lastTurnId: 'earlier-turn' }, threadId, forkCli ? 'completed' : 'rejected')).operation
         .resultThreadId,
@@ -737,7 +739,7 @@ export async function verifyCodexBrowserDirect(options: CodexBrowserDirectOption
     const pdfTrigger = page.getByRole('button', { name: projectPdf, exact: true });
     await pdfTrigger.click({ timeout: 15000 });
     const pdf = page.getByRole('dialog', { name: projectPdf, exact: true });
-    const openPdf = pdf.getByRole('link', { name: '打开 PDF', exact: true });
+    const openPdf = pdf.getByRole('link', { name: '新标签打开', exact: true });
     await expect(openPdf).toHaveAttribute('href', /^blob:/);
     const pdfUrl = await openPdf.getAttribute('href');
     assert.deepEqual(

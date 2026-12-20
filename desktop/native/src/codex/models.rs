@@ -208,7 +208,12 @@ done
         ..Default::default()
     };
     let endpoint = Endpoint::discover(path, &options, true).unwrap();
-    let desktop = Desktop::new(endpoint, History::open(path)?, Some(&cli));
+    let desktop = Desktop::new(
+        endpoint,
+        History::open(path)?,
+        Some(&cli),
+        Default::default(),
+    );
     let response = path.join("response");
     fs::write(
         &response,

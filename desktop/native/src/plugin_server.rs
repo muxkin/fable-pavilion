@@ -529,9 +529,10 @@ impl CodexServer {
                 let id = thread_id(&params["request"])?;
                 let action = serde_json::from_value(params["action"].clone())?;
                 let live = self.live(params, thread).cloned();
+                let epoch = thread_id(&params["epoch"])?;
                 let local = self.local.clone().context("尚未配置 Codex")?;
                 return self.start_job(id, Duration::from_secs(35), async move {
-                    local.execute(thread, live.as_ref(), id, action).await
+                    local.execute(thread, live.as_ref(), epoch, id, action).await
                 });
             }
             "codex/result" => {
