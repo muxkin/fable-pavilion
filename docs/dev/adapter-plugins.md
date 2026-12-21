@@ -122,6 +122,61 @@ agent-space-native --adapter result <REQUEST_ID>
 
 插件管理页通过官方 Codex 插件的 `codex/refresh` 请求查询默认实例及命名实例的连接状态。传入 `checkConnection: true` 时，插件检查当前可用的桌面 IPC、桌面工具或共享 App Server，返回 `{ connected }`。会话能否发送消息，仍由该会话的实时能力决定。
 
+#### Linux 桌面工具代发与会话权限
+
+以下结论来自 Linux 版 ChatGPT Desktop 26.1209.22210、内置 Codex 0.177.1 和隔离的本地模拟模型。测试使用桌面实际执行回合的 `turn_context` 核对权限。适配器在临时 Codex 主目录创建空会话，验证具名权限能跨进程保存和读回。只有探测通过且桌面支持代发时才开放预设。
+
+`send_message_to_thread` 只接受 `threadId`、`hostId`、`prompt`、`model` 和 `thinking`。追加 `permissions` 和 `approvalPolicy` 会触发参数校验失败，未生成新回合。`read_thread` 可以判断桌面加载状态，但无法读取输入框权限。桌面自身修改权限时，由持有会话的 App Server 执行 `thread/settings/update`。
+
+| 桌面状态 | 已验证的权限行为 |
+| --- | --- |
+| 新建且尚无回合 | 用 `thread/start` 指定现有项目 ID，再用 `thread/name/set` 持久化空会话。只在创建时指定工作区或完全访问，桌面首轮均回到测试环境的只读默认值。在释放会话前另行调用 `thread/settings/update` 保存具名配置后，只读、工作区和完全访问均可在首轮生效。项目 ID 保留，历史中只有一个回合。 |
+| 已有历史且为 `notLoaded` | 在同一 Codex 主目录下，独立 App Server 成功恢复会话后，可以用 `thread/settings/update` 保存具名 `permissions`、`approvalPolicy` 和 `approvalsReviewer`。释放写入权并用新连接复核后，桌面连续两次代发均沿用新设置。只读与工作区、工作区与完全访问两个方向的切换均已验证。 |
+| 桌面已加载且为 `idle` | 独立 App Server 更新时找不到会话，恢复时遇到已有写入方。它调用 `thread/unsubscribe` 只会得到自身的 `notLoaded`，桌面仍持有会话。需要由桌面本身或连接同一持有方的原生接口修改。 |
+
+权限预设会影响后续回合。用旧式 `sandboxPolicy` 代替具名配置时，审批策略可以保留，但工作区沙箱在桌面恢复后回到了测试环境的只读默认值。每次显式写入后，适配器等待写入进程退出，用新连接复核 `thread/resume` 返回的 `activePermissionProfile.id`、`sandbox.type`、`approvalPolicy` 和 `approvalsReviewer`。独立连接复核与桌面代发分属两次操作，期间可能有其他客户端修改设置，不能据此保证下一条消息的权限。
+
+`controls.permissionPreset` 表示可设置持久化预设。代发通道只在本机会话可发送且状态为 `notLoaded` 时提供此操作。预设路径不会为读取权限而恢复未加载的会话。当前订阅内，已保存的预设在发送前再次复核。复核失败时停止发送，桌面加载后清除预设显示并使旧请求失效。重新连接后未核对的权限显示为未知。此能力不开放审批、目标管理或中断。
+
+选择预设创建会话时，适配器先按项目及工作目录保存空会话，将新 ID 记入操作记录，再由插件确认会话为空、写入并复核权限，最后调用桌面代发工具一次。任何阶段结果不明确时保留操作记录，不自动换通道或重发。未选预设时仍由桌面 `create_thread` 一次提交。
+
+#### Linux 已加载会话的代发权限
+
+在可信电脑上保存工作并完全退出 ChatGPT，使用适配器的「以会话权限控制启动 ChatGPT」菜单或下面的命令。桌面进程仅在启动时继承调试管道，已运行的实例无法接收这对文件描述符。常规启动不启用该功能。启动器会随桌面运行，请保持它运行至退出 ChatGPT。
+
+```sh
+# Linux 系统安装
+/usr/lib/agent-space-native/official-plugins/codex/agent-space-adapter-codex --launch-permission-desktop
+
+# 便携版目录内
+./official-plugins/codex/agent-space-adapter-codex --launch-permission-desktop
+```
+
+- 仅适用于 `auto` 或 `delegated` 已选用桌面工具代发的本机会话。保留桌面的 App Server 连接，消息仍用 `send_message_to_thread` 发送。原生 IPC 和共享服务使用各自的权限路径。
+- 启动器持有 Chromium 调试管道。该管道具有桌面调试能力，仅在本机使用，不监听 TCP 端口。插件和启动器通过 Linux 抽象 Unix 套接字交换固定格式的会话权限请求，按桌面工具对端进程和 Codex 主目录定位，双方核对用户和插件可执行文件。更新替换插件后，旧启动器无法与新插件配对。请在方便退出桌面时用新菜单重新启动。
+- 菜单仅允许切换到只读和工作区内修改。若确需允许切换到完全访问，可由本机用户在上述命令后追加 `--allow-full-access`。这将允许有写权限的远端为目标会话关闭沙箱和逐次审批。该开关只限制这条管道的修改请求，不会降低已有权限，也不改变其他控制通道。
+- 启动器要求唯一桌面主窗口和唯一桌面服务。先通过桌面自身的 `thread/loaded/list` 确认会话已加载，再通过 `thread/resume`（`excludeTurns: true`）读取权限。`controls.permissionBridge` 表示读回成功，`bridgeFullAccess` 表示本次启动允许选择完全访问。无法确认时回到桌面管理。桌面内部接口可能随版本变化。
+- 写入前重新核对会话、连接版本、授权和权限状态，调用 `thread/settings/update` 后核对回复、`thread/settings/updated` 通知和再次读回的设置。结果不明时不自动重试。代发前再次核对快照，检查和发送之间仍有并发修改的可能。该设置影响后续代发，桌面输入框手动发送时可以另选权限。
+- Linux ChatGPT Desktop 26.1209.22210 的隔离测试中，前台保持会话 A，Rust 插件修改后台会话 B 并代发。B 的实际回合依次记录工作区可写、只读、工作区可写。在第三轮执行中切到只读，第三轮仍使用工作区权限，第四轮执行时为只读。旧权限版本和菜单启动下切到完全访问的请求均被拒绝。使用另一份插件可执行文件时仍可代发，但无法修改已加载会话的权限。
+
+#### Linux 桌面原生队列的能力边界
+
+下列行为来自 Linux 版 ChatGPT Desktop 26.1209.22210、内置 Codex 0.177.1 和本地模拟模型的隔离验证。它们描述上游接口的能力。当前适配器没有把此队列用作自动发送通道。
+
+桌面通过私有 stdio 持有会话时，同一用户、同一 `CODEX_HOME` 的另一个 App Server 可以向已持久化的本机会话提交 `thread/queue/add`。提交端无须 `thread/resume`。本地桌面识别 `codex://threads/wake/<会话 UUID>`，会检查队列并在有待处理消息时恢复目标会话。该链接是版本相关的实现细节，升级后应重新验证。链接只携带会话 ID，正文和附件走队列。
+
+| 操作 | 可验证的结果 |
+| --- | --- |
+| 投递 | `queuedSubmission.id` 标识队列项。没有进程加载会话时，消息可以一直留在队列中。唤醒命令退出也不能证明已执行。 |
+| 追踪 | 用 `clientUserMessageId` 关联队列项及历史中用户消息的 `clientId`。区分等待、进入回合和回合完成。跨进程读取到的 `notLoaded` 只反映查询端。 |
+| 重试 | 同一个 `clientUserMessageId` 重复入队会生成多个队列项。回执不明时先核对队列和历史，不能直接重发或切换为工具代发。 |
+| 排队 | 忙碌时等待当前回合结束。待处理项支持 `thread/queue/list`、`update`、`delete`、`reorder`。这些 ID 与桌面跟随 IPC 的队列记录不可混用。 |
+| 实时控制 | 投递端不能据此开启权限修改、审批、插话或中断。独立进程调用 `thread/settings/update`、`turn/steer` 和 `turn/interrupt` 时找不到目标会话，尝试恢复已有写入方的会话也会被拒绝。 |
+
+新会话需要先有持久化记录。仅用 `thread/start` 传入有效的 `projectId` 后就关闭创建端，另一个进程可能收到 `no rollout found`。在隔离测试中，创建端调用 `thread/name/set` 保存标题并退出后，投递端能找到空会话，桌面执行首条消息后仍保留原项目 ID。项目归属在创建时指定，无须事后重新分配。
+
+队列提交参数不含模型、推理强度或权限覆盖。桌面恢复会话时可能使用自己的设置。创建端返回的模型和审批策略与桌面实际执行值可能不同，不能用创建回执或历史权限填充实时控件。
+
 ### Codex 会话控制模式
 
 在各实例的 `config.controlMode` 中指定模式。默认实例还可用 `POCKET_NATIVE_CODEX_CONTROL_MODE` 覆盖该配置。未配置时使用 `auto`，不接受未知值。切换配置后重启适配器。远程消息不能改变模式。
@@ -131,23 +186,32 @@ agent-space-native --adapter result <REQUEST_ID>
 | `auto` | 优先按 `desktop` 规则连接。没有确认原生会话时，桌面同时提供 `read_thread` 和 `send_message_to_thread` 才能代发 | 具备代发能力且桌面提供 `list_projects` 与 `create_thread` 时，按 `delegated` 规则新建 |
 | `desktop` | 使用桌面 IPC 跟随会话持有者。IPC 不可用时，只有桌面 `read_thread` 确认本机目标处于 `active` 或 `idle`，并且共享 App Server 的 `thread/loaded/list` 包含同一 ID，才尝试加入。核对 `thread/resume` 响应后，通过同一连接处理输入、设置、实时事件和审批 | 在 Codex 桌面新建。工作台不会用工具代发首条消息 |
 | `shared` | 信任本机所选 Codex 主目录的共享 App Server。只加入该服务已加载且本机历史可见的会话。无需桌面工具确认，桌面未运行时也可能控制该服务中的会话 | 在连接同一服务的桌面新建并打开 |
-| `delegated` | 通过桌面 `send_message_to_thread` 代发，支持文本和文件引用。消息可能带有 ChatGPT 来源标签，无法读取或指定桌面输入框的权限 | 使用 `list_projects` 取得桌面项目 ID，`create_thread` 一次提交项目和首条消息。回执不明确时不重发 |
+| `delegated` | 通过桌面 `send_message_to_thread` 代发，支持文本和文件引用。消息可能带有 ChatGPT 来源标签。通过能力探测后，可为桌面未加载的会话保存权限预设 | 默认使用 `create_thread`。显式选择权限时先保存空会话和预设，复核后由桌面代发首条消息 |
 | `standalone` | 桌面报告 `notLoaded` 时，发送前复核状态并启动内置 `codex app-server --listen stdio://`。写锁冲突、连接失败或指定权限未获确认时拒绝发送 | 独立创建空会话，再提交原生首条输入。支持技能、插件、自定义目录和原生图片。桌面侧栏可能显示未分类 |
 
-自动模式按会话选择通道，不启动独立服务。代发期间，桌面决定执行权限，工作台不提供原生权限修改、审批或中断。原生连接恢复时重新确认会话，旧连接的请求不会在新连接上重发。显式选择 `desktop` 或 `shared` 时，原生连接不可用就只读。独立模式遇到已加载的桌面会话时也只提供查看。数据库中的历史权限不代表桌面输入框的当前选择。
+自动模式按会话选择通道。代发时，内置 App Server 仅短时处理能力探测、建档和权限预设，消息由桌面执行。桌面已加载的代发会话默认在桌面修改权限。Linux 上显式启用权限管道后，也可通过工作台修改。原生连接恢复时重新确认会话，旧连接的请求不会在新连接上重发。显式选择 `desktop` 或 `shared` 时，原生连接不可用就只读。独立模式遇到已加载的桌面会话时也只提供查看。数据库中的历史权限不代表桌面输入框的当前选择。
 
 #### Linux 共享服务接入
 
-仅在确认桌面和适配器要使用同一个本机服务时选择 `shared`。插件校验 Unix 套接字归属和权限、握手返回的 Codex 主目录、`thread/loaded/list` 和 `thread/resume` 返回的会话 ID 与状态。连接不可用时仅提供历史，无法借此接管私有 stdio 进程中的会话。服务已加载某个会话并不能证明桌面当前打开了它。
+共享连接在桌面启动时建立。Linux 版 ChatGPT Desktop 26.1209.22210 普通启动后，再用同一用户目录传入共享地址启动，第二个进程会正常退出，原进程仍使用私有 stdio。只设置 `CODEX_APP_SERVER_USE_LOCAL_DAEMON=1` 也不能保证桌面使用守护进程。以每个会话实际确认的 `controlSource` 为准。
 
-在支持该启动参数的 Linux 版 ChatGPT Desktop 上，先保存工作并完全退出桌面。确认本机服务已启动，使用同一用户和同一 `CODEX_HOME` 启动桌面。以下示例使用默认的本机套接字路径。
+在此桌面版本和 Codex 0.177.3 共享服务上，插件可在空闲和运行中通过 `thread/settings/update` 更新后续回合的权限。隔离模型测试中，桌面代发的实际回合依次使用工作区、只读、完全访问、工作区。运行中改为只读不会追溯修改已开始的回合。前端按设备、实例、会话、控制来源和是否为预设区分控制菜单，切换连接时重新读取可用操作。
+
+在支持共享连接的 ChatGPT Desktop 上，先保存工作并完全退出 ChatGPT。在应用菜单右键点击「子虚亭适配器」，选择「以共享 Codex 启动 ChatGPT」。桌面便携版需要先运行一次适配器来登记入口。也可从本机终端执行同一操作，以下命令分别适用于 Debian 安装包和桌面便携包根目录。
 
 ```sh
-socket="${CODEX_HOME:-$HOME/.codex}/app-server-control/app-server-control.sock"
-test -S "$socket" && CODEX_APP_SERVER_WS_URL="ws+unix://localhost${socket}:/rpc" chatgpt
+# Debian
+/usr/lib/agent-space-native/official-plugins/codex/agent-space-adapter-codex --launch-shared-desktop
+
+# Portable
+./official-plugins/codex/agent-space-adapter-codex --launch-shared-desktop
 ```
 
-若套接字不存在，可先查看 `codex app-server daemon version`，在支持此命令的版本上按需运行 `codex app-server daemon start`。适配器配置为 `shared` 后，在桌面打开目标会话，核对工作台的 `controlSource` 和双方的权限。仅设置 `CODEX_APP_SERVER_USE_LOCAL_DAEMON=1` 不能证明桌面已连接该服务。上面的 URL 是桌面实现细节，升级后需复核。恢复原配置时完全退出桌面，去掉 URL 覆盖，适配器切回 `desktop`，分别重新启动。
+启动操作使用当前用户的环境。两端应使用相同的 Codex 目录（`POCKET_NATIVE_CODEX_HOME`、`CODEX_HOME` 或默认的 `~/.codex`）。优先复用已有服务。若端点缺失或拒绝连接，入口尝试调用完整 Codex CLI 的 `codex app-server daemon start`。可用 `POCKET_NATIVE_CODEX_CLI` 指定绝对路径，默认从 `PATH` 和 `~/.local/bin` 查找。仅有桌面内置程序时可能无法安装守护进程。套接字权限、服务用户、握手返回的目录或会话查询能力不符合要求时停止启动。入口不会关闭运行中的桌面，也不会通过远程请求启动桌面。
+
+在桌面打开目标会话。保留 `auto` 时，插件在没有原生 IPC 所有者的情况下要求桌面通过 `read_thread` 确认会话，同时核对 `thread/loaded/list` 和 `thread/resume`。工作台快照的 `controlSource` 为 `shared` 才表示该会话已接入共享服务。未确认时仍按原模式代发或只读。显式配置 `shared` 则以指定服务已加载的会话为准，无须桌面确认。该模式不接管私有 stdio 会话。
+
+启动入口仅向本次桌面进程传入 `CODEX_HOME` 和 `CODEX_APP_SERVER_WS_URL`。后者的 `ws+unix` 地址格式属于桌面实现细节，升级后需复核。完全退出后从原图标启动即可恢复平常的连接方式。共享守护进程由 Codex CLI 管理，退出桌面不会自动停止它。
 
 共享连接通过 `turn/start`、`turn/steer`、`turn/interrupt` 控制任务。`thread/settings/update` 的空响应仅表示已受理，插件还要核对同一会话的设置回显或 `thread/settings/updated` 通知。权限变更不通过恢复会话模拟。回合结束时，`itemsView: "summary"` 可以只包含最终答复，`notLoaded` 可以没有条目。插件按原生条目 ID 合并增量，保留用户输入与工具顺序，完整快照才替换已有列表。旧版无标记的非空列表沿用完整快照语义。
 

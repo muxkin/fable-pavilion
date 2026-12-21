@@ -3,6 +3,7 @@ import { shallowRef } from 'vue';
 import { writeRef, watchRender } from './render-effects';
 import { capabilityEnabled, type BackendInfo } from '../shared/backends';
 import type { ControlAction, ControlCatalog, ControlState } from '../shared/controls';
+import type { ThreadView } from '../shared/types';
 import { remoteFetch } from './device-session';
 import { exportSessionLog, downloadFile } from './file-client';
 import { ComposerPopover } from './ComposerPopover';
@@ -38,6 +39,7 @@ const headings = {
 export const ConversationControls = tsxComponent(function ConversationControls(_props: {
   id: string;
   state?: ControlState;
+  controlSource?: ThreadView['controlSource'];
   backend?: BackendInfo;
   disabled: boolean;
   connected?: boolean;
@@ -76,6 +78,7 @@ export const ConversationControls = tsxComponent(function ConversationControls(_
   return ({
     id,
     state,
+    controlSource,
     backend,
     disabled,
     connected = true,
@@ -117,8 +120,28 @@ export const ConversationControls = tsxComponent(function ConversationControls(_
     const skills = !limitedSend && (!backend || capabilityEnabled(backend.capabilities.skills));
     const plugins = !limitedSend && capabilityEnabled(backend?.capabilities.plugins);
     const antigravity = backend?.product === 'antigravity';
-    const canChangePermission = !limitedSend && has('permission');
+    const delegated = controlSource === 'delegated';
+    const preset = (delegated || !!limitedSend) && state?.permissionPreset === true;
+    const bridged = delegated && !preset && state?.permissionBridge === true;
+    const desktopManaged = delegated && !preset && !bridged;
+    const shared = controlSource === 'shared';
+    const canChangePermission =
+      has('permission') &&
+      controlSource !== 'observe' &&
+      (bridged
+        ? connected &&
+          !catalogError &&
+          !catalogLoading &&
+          catalog?.state?.permissionBridge === true &&
+          !catalog.state.permissionPreset &&
+          !!state?.permissionRevision &&
+          state.permissionRevision === catalog.state.permissionRevision
+        : (delegated || limitedSend
+            ? preset && catalog?.state?.permissionPreset === true
+            : !catalog?.state?.permissionPreset) && !catalog?.state?.permissionBridge);
     const showPermission =
+      desktopManaged ||
+      preset ||
       canChangePermission ||
       (!antigravity && !!current?.permission) ||
       request?.target === 'permission';
@@ -132,11 +155,16 @@ export const ConversationControls = tsxComponent(function ConversationControls(_
       showGoal ||
       (request && request.target !== 'permission');
     const permission = catalog?.permissions.find((p) => p.id === current?.permission);
-    const permissionName =
-      permissionNames[current?.permission ?? ''] ??
-      permission?.name ??
-      current?.permission ??
-      '权限';
+    const permissionName = desktopManaged
+      ? '桌面管理'
+      : (permissionNames[current?.permission ?? ''] ?? permission?.name ?? current?.permission ?? '权限');
+    const permissionHeading = bridged
+      ? '会话权限 · 桌面代发'
+      : preset
+        ? '会话权限预设'
+        : shared
+          ? '会话权限 · 共享服务'
+          : '会话权限';
     const permissionUnavailable =
       catalog?.permissionUnavailableReason ||
       (antigravity ? '请在电脑上的 Antigravity 查看或修改权限。' : '当前会话不支持修改权限');
@@ -171,8 +199,8 @@ export const ConversationControls = tsxComponent(function ConversationControls(_
         <ComposerPopover
           hidden={!showPermission}
           label="会话权限"
-          title={`会话权限：${permissionName}`}
-          menu
+          title={preset ? `权限预设：${permissionName}` : `会话权限：${permissionName}`}
+          menu={!desktopManaged}
           className="permission-trigger"
           openRequest={request?.target === 'permission' ? request.sequence : 0}
           onOpen={reload}
@@ -180,6 +208,7 @@ export const ConversationControls = tsxComponent(function ConversationControls(_
             <>
               <Icon name="shield" size={17} />
               <span title={permissionName}>
+                {preset && (current?.permission ? '预设 · ' : '预设')}
                 {permissionName === '工作区内修改' ? '工作区' : permissionName}
               </span>
               <Icon name="down" size={13} />
@@ -187,26 +216,35 @@ export const ConversationControls = tsxComponent(function ConversationControls(_
           }
           children={(close) => (
             <>
-              <p class="popover-eyebrow">会话权限</p>
-              {error && (
+              <p class="popover-eyebrow">{permissionHeading}</p>
+              {desktopManaged && (
+                <p class="popover-note">消息由桌面代发。请在 ChatGPT 桌面查看或修改此会话的权限。</p>
+              )}
+              {bridged && <p class="popover-note">仅修改此会话的代发权限。桌面输入框可以使用其他权限。</p>}
+              {preset && canChangePermission && <p class="popover-note">{current?.permissionDescription}</p>}
+              {!desktopManaged && catalogError && (
                 <p class="popover-error" role="alert">
-                  {error}
+                  {catalogError}
                   <button type="button" onClick={reload}>
                     重试
                   </button>
                 </p>
               )}
-              {!catalog && !error && connected && <p class="popover-note">正在读取权限…</p>}
-              {catalog && ((current?.permission && !permission) || !canChangePermission) && (
-                <p class="permission-custom">
-                  <strong>{permissionName}</strong>
-                  {(current?.permissionDescription || permission?.description || !antigravity) && (
-                    <span>
-                      {current?.permissionDescription || permission?.description || '保留当前原生配置'}
-                    </span>
-                  )}
-                </p>
+              {!desktopManaged && (!catalog || (bridged && catalogLoading)) && !catalogError && connected && (
+                <p class="popover-note">正在读取权限…</p>
               )}
+              {!desktopManaged &&
+                catalog &&
+                ((current?.permission && !permission) || !canChangePermission) && (
+                  <p class="permission-custom">
+                    <strong>{permissionName}</strong>
+                    {(current?.permissionDescription || permission?.description || !antigravity) && (
+                      <span>
+                        {current?.permissionDescription || permission?.description || '保留当前原生配置'}
+                      </span>
+                    )}
+                  </p>
+                )}
               {canChangePermission &&
                 catalog?.permissions.map((p) => (
                   <button
@@ -217,7 +255,7 @@ export const ConversationControls = tsxComponent(function ConversationControls(_
                     disabled={locked || (antigravity && (catalogLoading || !!error))}
                     class="permission-option"
                     onClick={() => {
-                      if (current?.permission !== p.id)
+                      if (preset || current?.permission !== p.id)
                         action({
                           action: 'permission',
                           value: p.id,
@@ -236,10 +274,15 @@ export const ConversationControls = tsxComponent(function ConversationControls(_
                     {current?.permission === p.id && <Icon name="check" size={18} />}
                   </button>
                 ))}
-              {(catalog || (antigravity && !connected)) && !canChangePermission && (
-                <p class="popover-note">{permissionUnavailable}</p>
+              {!desktopManaged &&
+                !catalogLoading &&
+                (catalog || (antigravity && !connected)) &&
+                !canChangePermission && <p class="popover-note">{permissionUnavailable}</p>}
+              {running && !desktopManaged && (
+                <p class="popover-note permission-timing">
+                  {shared ? '修改从下一轮生效，当前任务继续使用原权限。' : '正在执行的任务遵守原生生效时机'}
+                </p>
               )}
-              {running && <p class="popover-note permission-timing">正在执行的任务遵守原生生效时机</p>}
             </>
           )}
         />

@@ -947,7 +947,12 @@ impl DeviceSession {
         }
         let (request, mut change, draft) =
             serde_json::from_value::<conversations::Request>(body)?.parse(method)?;
-        if change.separate_first_turn() {
+        if change.delegated_preset() {
+            ensure!(
+                connector.has_delegated_permissions(),
+                "此 Codex 实例不支持会话权限预设"
+            );
+        } else if change.separate_first_turn() {
             ensure!(
                 connector.has_creation_tools(),
                 "此 Codex 实例不支持新会话工具"

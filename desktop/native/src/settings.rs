@@ -35,13 +35,21 @@ pub(crate) fn unconfirmed_permission(delegated: bool) -> Value {
 
 #[cfg(feature = "official-plugins")]
 pub(crate) fn view_controls(view: Option<&View>) -> Value {
-    let writable = view.is_some_and(View::supports_controls);
+    let writable = view.is_some_and(|v| {
+        v.supports_controls() || v.can_preset_permission() || v.can_bridge_permission()
+    });
     let delegated = view.is_some_and(|v| v.thread["controlSource"] == "delegated");
     let state = view
         .filter(|_| writable)
         .map(|v| v.thread["controls"].clone())
         .unwrap_or_else(|| unconfirmed_permission(delegated));
     let mut result = controls(state, writable);
+    if view.is_some_and(View::can_bridge_permission)
+        && result["state"]["bridgeFullAccess"] != true
+        && let Some(options) = result["permissions"].as_array_mut()
+    {
+        options.retain(|option| option["id"] != ":danger-full-access");
+    }
     if !writable {
         result["permissionUnavailableReason"] = json!(if delegated {
             "请在 Codex 桌面确认实际执行权限。"
@@ -85,6 +93,10 @@ fn approval(id: &str) -> &'static str {
     }
 }
 
+pub(crate) fn valid_permission(id: &str) -> bool {
+    PERMISSIONS.iter().any(|option| option.0 == id)
+}
+
 pub fn permission_change(body: &Value) -> Result<Value> {
     let control = body.as_object().context("会话权限参数无效")?;
     ensure!(
@@ -92,10 +104,7 @@ pub fn permission_change(body: &Value) -> Result<Value> {
         "会话权限参数无效"
     );
     let id = body["value"].as_str().context("会话权限参数无效")?;
-    ensure!(
-        PERMISSIONS.iter().any(|option| option.0 == id),
-        "权限选项无效"
-    );
+    ensure!(valid_permission(id), "权限选项无效");
     ensure!(
         body.get("expected").is_some_and(
             |value| value.is_null() || value.as_str().is_some_and(|value| value.len() <= 200)
@@ -120,6 +129,12 @@ pub fn permission_request(view: &View, input: &Value) -> Result<Value> {
         "会话权限已变化"
     );
     let id = input["value"].as_str().context("权限选项无效")?;
+    permission_params(id)
+}
+
+#[cfg(feature = "official-plugins")]
+pub(crate) fn permission_params(id: &str) -> Result<Value> {
+    ensure!(valid_permission(id), "权限选项无效");
     Ok(json!({"permissions":id,"approvalPolicy":approval(id),"approvalsReviewer":"user"}))
 }
 

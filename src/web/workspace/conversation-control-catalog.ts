@@ -1,6 +1,7 @@
 import { shallowRef } from 'vue';
 import type { BackendInfo } from '../../shared/backends';
 import type { ControlCatalog, ControlState } from '../../shared/controls';
+import type { ThreadView } from '../../shared/types';
 import { deviceSession } from '../device-session';
 import { watchRender } from '../render-effects';
 
@@ -22,13 +23,23 @@ export function useConversationControlCatalog() {
     backend?: BackendInfo;
     deviceId: string;
     threadId?: string;
+    controlSource?: ThreadView['controlSource'];
     connected: boolean;
     state?: ControlState;
     refresh: string;
     turnId?: string | null;
   }) => {
     const { backendId, backend, deviceId, threadId, connected, state, refresh, turnId } = options;
-    const key = JSON.stringify([deviceId, backendId, threadId]);
+    // A thread can change owners without changing its ID or permission value.
+    // Never carry a previous owner's actions into the new connection.
+    const key = JSON.stringify([
+      deviceId,
+      backendId,
+      threadId,
+      options.controlSource,
+      !!state?.permissionPreset,
+      state?.permissionBridge ? state.permissionRevision : null,
+    ]);
     const current = snapshot.value?.key === key ? snapshot.value : undefined;
     const retry = manualRefresh.value;
     watchCatalog(() => {

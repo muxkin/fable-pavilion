@@ -321,6 +321,10 @@ impl Backend {
         self.available().control_mode == ControlMode::Standalone
     }
 
+    pub(crate) fn has_delegated_permissions(&self) -> bool {
+        self.available().delegated_permissions
+    }
+
     pub(crate) fn has_creation_tools(&self) -> bool {
         self.available().create_tools
     }
@@ -666,16 +670,19 @@ impl Backend {
         let Some(live) = self.watch(thread) else {
             return Outcome::Uncertain;
         };
-        if !matches!(
-            self.manage(
-                thread.to_string(),
-                Some(&live),
-                Uuid::new_v4(),
-                Change::Open
+        // Opening in Desktop first would acquire the writer before the preset can be saved.
+        if first.permission.is_none()
+            && !matches!(
+                self.manage(
+                    thread.to_string(),
+                    Some(&live),
+                    Uuid::new_v4(),
+                    Change::Open
+                )
+                .await,
+                Outcome::Completed(None)
             )
-            .await,
-            Outcome::Completed(None)
-        ) {
+        {
             return Outcome::Uncertain;
         }
         let mut updates = live.0.updates.clone();
@@ -694,6 +701,25 @@ impl Backend {
         };
         if !view.turns.is_empty() || !view.messages.is_empty() || view.thread["canSend"] != true {
             return Outcome::Uncertain;
+        }
+        if let Some(permission) = first.permission {
+            if !view.can_preset_permission()
+                || !first.skill_ids.is_empty()
+                || !first.plugin_ids.is_empty()
+            {
+                return Outcome::Uncertain;
+            }
+            let action = Action::DelegatedFirstSend {
+                text: first.text,
+                files: first.files,
+                permission,
+                model: first.model,
+                thinking: first.thinking,
+            };
+            return match self.execute(thread, &live, request, action).await {
+                Outcome::Completed(None) => Outcome::Completed(Some(thread)),
+                _ => Outcome::Uncertain,
+            };
         }
         let Ok(tools) = self
             .select_tools(thread, Some(&live), &first.skill_ids, &first.plugin_ids)
@@ -974,7 +1000,8 @@ pub(crate) fn info(available: Availability, transport: Option<LiveTransport>) ->
     }
     Some(json!({
         "id":ID,"product":"codex","name":"Codex","connected":available.ipc_online || status["connected"] == true,"version":null,"profile":"rust-native",
-        "presentation":{"description":"Codex 桌面","creation":{"empty":true,"attachments":available.create_attachments,"tools":available.create_tools,"createProject":available.create_tools,"permission":"native","preset":false,"plan":false,"notice":match available.control_mode {
+        "presentation":{"description":"Codex 桌面","creation":{"empty":true,"attachments":available.create_attachments,"tools":available.create_tools,"createProject":available.create_tools,"permission":if available.delegated_permissions {"select"} else {"native"},"preset":false,"plan":false,"notice":match available.control_mode {
+            _ if available.delegated_permissions => "可预设会话权限，影响首条及后续消息。留空沿用桌面默认权限。",
             ControlMode::Auto | ControlMode::Delegated => "桌面工具代发首条消息，权限由 Codex 决定",
             ControlMode::Standalone => "由独立 App Server 创建和执行",
             ControlMode::Desktop | ControlMode::Shared => "请在 Codex 桌面新建会话",

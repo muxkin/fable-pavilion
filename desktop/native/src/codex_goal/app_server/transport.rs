@@ -30,12 +30,12 @@ fn resolve_socket_path(home: &Path) -> Result<std::path::PathBuf> {
     let dir_path = home.join("app-server-control");
     let link_path = dir_path.join("app-server-control.sock");
     let dir_meta = fs::symlink_metadata(&dir_path)?;
-    let link_meta = fs::symlink_metadata(&link_path)?;
     let uid = rustix::process::geteuid().as_raw();
     ensure!(
         dir_meta.is_dir() && dir_meta.uid() == uid && dir_meta.mode() & 0o777 == 0o700,
         "Codex App Server Socket 目录权限无效"
     );
+    let link_meta = fs::symlink_metadata(&link_path)?;
     if link_meta.file_type().is_symlink() {
         ensure!(
             link_meta.uid() == uid,
@@ -75,6 +75,11 @@ fn resolve_socket_path(home: &Path) -> Result<std::path::PathBuf> {
 
 #[cfg(unix)]
 impl AppServer {
+    #[cfg(all(feature = "official-plugins", target_os = "linux"))]
+    pub(crate) fn control_socket(home: &Path) -> Result<std::path::PathBuf> {
+        resolve_socket_path(home)
+    }
+
     pub(crate) fn available(home: &Path) -> bool {
         resolve_socket_path(home).is_ok()
     }

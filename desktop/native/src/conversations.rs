@@ -28,6 +28,7 @@ pub struct Request {
     project_path: Option<String>,
     model: Option<String>,
     thinking: Option<String>,
+    permission: Option<String>,
     last_turn_id: Option<String>,
     draft_id: Option<Uuid>,
     #[serde(default)]
@@ -50,6 +51,7 @@ pub(crate) struct FirstTurn {
     pub(crate) plugin_ids: Vec<String>,
     pub(crate) model: Option<String>,
     pub(crate) thinking: Option<String>,
+    pub(crate) permission: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -66,6 +68,8 @@ pub enum Change {
         project_path: Option<String>,
         model: Option<String>,
         thinking: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         files: Vec<Attachment>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -80,6 +84,16 @@ pub enum Change {
 impl Request {
     pub(crate) fn parse(mut self, method: &str) -> Result<(Uuid, Change, Option<DraftUploads>)> {
         let creating = method == "thread.create";
+        if let Some(id) = &self.permission {
+            ensure!(
+                creating
+                    && crate::settings::valid_permission(id)
+                    && self.project_path.is_none()
+                    && self.skill_ids.is_empty()
+                    && self.plugin_ids.is_empty(),
+                "会话权限预设参数无效"
+            );
+        }
         let renaming = method == "thread.rename";
         ensure!(
             (method == "thread.fork" || self.last_turn_id.is_none())
@@ -174,6 +188,7 @@ impl Request {
                     project_path: self.project_path,
                     model: self.model,
                     thinking: self.thinking,
+                    permission: self.permission,
                     files: Vec::new(),
                     skill_ids: self.skill_ids,
                     plugin_ids: self.plugin_ids,
@@ -207,10 +222,21 @@ impl Change {
         }
     }
 
+    pub(crate) fn delegated_preset(&self) -> bool {
+        matches!(
+            self,
+            Self::Create {
+                permission: Some(_),
+                ..
+            }
+        )
+    }
+
     // Both sides of the plugin protocol must agree on who sends the first turn.
     // create_thread already delivers the prompt, regardless of follower IPC.
     pub(crate) fn separate_first_turn(&self) -> bool {
-        matches!(self, Self::Create { skill_ids, plugin_ids, project_path, prefer_blank, .. }
+        self.delegated_preset()
+            || matches!(self, Self::Create { skill_ids, plugin_ids, project_path, prefer_blank, .. }
             if !skill_ids.is_empty() || !plugin_ids.is_empty() || project_path.is_some() || *prefer_blank)
     }
 
@@ -225,6 +251,7 @@ impl Change {
             plugin_ids,
             model,
             thinking,
+            permission,
             ..
         } = self
         else {
@@ -237,6 +264,7 @@ impl Change {
             plugin_ids: plugin_ids.clone(),
             model: model.clone(),
             thinking: thinking.clone(),
+            permission: permission.clone(),
         })
     }
 

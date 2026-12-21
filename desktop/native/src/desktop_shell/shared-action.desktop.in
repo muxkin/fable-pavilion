@@ -1,0 +1,11 @@
+Actions=PermissionCodex;SharedCodex;
+
+[Desktop Action PermissionCodex]
+Name=Start ChatGPT with Codex thread permissions
+Name[zh]=以会话权限控制启动 ChatGPT
+Exec=@PLUGIN@ --launch-permission-desktop
+
+[Desktop Action SharedCodex]
+Name=Start ChatGPT with shared Codex
+Name[zh]=以共享 Codex 启动 ChatGPT
+Exec=@PLUGIN@ --launch-shared-desktop

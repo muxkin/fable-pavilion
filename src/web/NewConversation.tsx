@@ -125,6 +125,8 @@ export const NewConversation = tsxComponent(function NewConversation(initialProp
     const catalog = catalogState.value;
     const permission = permissionState.value;
     const preset = presetState.value;
+    const unavailablePermission = !!permission &&
+      (creation?.permission !== 'select' || !catalog?.permissions.some((p) => p.id === permission));
     const plan = planState.value;
     watchCatalog(() => {
       const c = new AbortController();
@@ -448,6 +450,12 @@ export const NewConversation = tsxComponent(function NewConversation(initialProp
           ) : (
             <p class="hint">{creation?.notice ?? '沿用原生创建设置'}</p>
           )}
+          {unavailablePermission && (
+            <p class="hint" role="alert">
+              暂时无法确认草稿中的权限预设。
+              <button type="button" disabled={disabled} onClick={() => setPermission('')}>清除预设并沿用默认权限</button>
+            </p>
+          )}
           <details class="optional-title">
             <summary>自定义标题（可选）</summary>
             <input
@@ -502,6 +510,7 @@ export const NewConversation = tsxComponent(function NewConversation(initialProp
               disabled ||
               uploading ||
               hasUploadFailure ||
+              unavailablePermission ||
               (requireProject && !projectId) ||
               (!!draft.uploads.length && !canAttach) ||
               (pickedTools && !canChooseTools) ||
@@ -509,7 +518,7 @@ export const NewConversation = tsxComponent(function NewConversation(initialProp
             }
             placeholder="发送第一条消息，开始新会话…"
             onSubmit={() => {
-              if (requireProject && !projectId) return;
+              if (unavailablePermission || (requireProject && !projectId)) return;
               onCreate({
                 prompt: draft.text,
                 ...(draft.uploads.length

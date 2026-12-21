@@ -207,6 +207,9 @@ jobs:
           desktop-file-validate /usr/share/applications/org.agent-space.adapter.desktop
           grep -Fx 'Name=Fable Pavilion Adapter' /usr/share/applications/org.agent-space.adapter.desktop
           grep -Fx 'Name[zh]=子虚亭适配器' /usr/share/applications/org.agent-space.adapter.desktop
+          grep -Fx 'Exec=/usr/lib/agent-space-native/official-plugins/codex/agent-space-adapter-codex --launch-permission-desktop' /usr/share/applications/org.agent-space.adapter.desktop
+          grep -Fx 'Actions=PermissionCodex;SharedCodex;' /usr/share/applications/org.agent-space.adapter.desktop
+          grep -Fx 'Exec=/usr/lib/agent-space-native/official-plugins/codex/agent-space-adapter-codex --launch-shared-desktop' /usr/share/applications/org.agent-space.adapter.desktop
           cmp src/web/public/app-icons/wuyou-512.png /usr/share/icons/hicolor/512x512/apps/org.agent-space.adapter.png
           test ! -e /usr/lib/agent-space-native/gateway
           (cd desktop/native && cargo build --release --locked --example native-storage-fixture)

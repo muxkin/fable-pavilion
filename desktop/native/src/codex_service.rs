@@ -74,6 +74,8 @@ pub(crate) struct Availability {
     pub create_tools: bool,
     #[serde(default)]
     pub bundled_app_server: bool,
+    #[serde(default)]
+    pub delegated_permissions: bool,
     pub rename: bool,
     pub fork: bool,
     pub fork_reply: bool,
@@ -194,6 +196,11 @@ impl Local {
             create_attachments: create,
             create_tools: standalone && create,
             bundled_app_server,
+            delegated_permissions: delegated
+                && self
+                    .desktop
+                    .as_ref()
+                    .is_some_and(|d| d.reply_fork.supports_presets()),
             rename: catalog.has(Tool::Rename),
             fork: catalog.has(Tool::Fork),
             fork_reply: self
@@ -485,8 +492,13 @@ impl Local {
         if matches!(change, conversations::Change::Create { .. }) {
             let allowed = match desktop.mode {
                 ControlMode::Desktop | ControlMode::Shared => false,
-                ControlMode::Auto | ControlMode::Delegated => !change.separate_first_turn(),
-                ControlMode::Standalone => change.separate_first_turn(),
+                ControlMode::Auto | ControlMode::Delegated => {
+                    !change.separate_first_turn()
+                        || (change.delegated_preset() && self.availability().delegated_permissions)
+                }
+                ControlMode::Standalone => {
+                    change.separate_first_turn() && !change.delegated_preset()
+                }
             };
             if !allowed {
                 return Outcome::Rejected(

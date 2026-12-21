@@ -27,6 +27,9 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[path = "delegated_permissions.rs"]
+mod presets;
+
 #[path = "desktop_item_pages.rs"]
 mod item_pages;
 
@@ -68,6 +71,8 @@ pub(super) async fn run(
         None
     };
     let mut stream = tools.connect(Tool::ReadThread).await?;
+    #[cfg(target_os = "linux")]
+    let mut bridge = crate::codex_bridge::Session::new(&stream, history.home(), id);
     let mut epoch = Uuid::new_v4();
     let mut revision = 0;
     let mut next_refresh = tokio::time::Instant::now();
@@ -85,6 +90,8 @@ pub(super) async fn run(
     let mut pages = item_pages::ItemPages::default();
     let mut force_refresh = false;
     let mut pending_settings: Option<(String, String, Option<Instant>)> = None;
+    let mut preset_available = false;
+    let mut updated = None;
     let mut pending_controls: Option<(Value, String)> = None;
     loop {
         tokio::select! {
@@ -106,12 +113,24 @@ pub(super) async fn run(
                 };
                 next_refresh = tokio::time::Instant::now() + poll_delay;
                 let selected = Route::select(mode, &activity.status, bundled_cli.is_some(), tools.catalog().can_message());
-                if route != selected {
+                let can_preset = selected == Route::Delegate
+                    && activity.can_send && activity.status == "notLoaded"
+                    && desktop.reply_fork.supports_presets();
+                updated = activity.updated_at;
+                if route != selected || can_preset != preset_available {
+                    if route != selected { pending_settings = None; }
+                    preset_available = can_preset;
+                    force_refresh = true;
                     route = selected;
                     epoch = Uuid::new_v4();
-                    pending_settings = None;
                     pending_controls = None;
                 }
+                #[cfg(target_os = "linux")]
+                let bridge_controls = bridge.refresh(
+                    selected == Route::Delegate && desktop_active, &mut epoch, last_active, force_refresh,
+                ).await;
+                #[cfg(not(target_os = "linux"))]
+                let bridge_controls: Option<Value> = None;
                 let store = history.clone();
                 let scanner = question_scanner.clone();
                 let prior = previous.take();
@@ -130,6 +149,7 @@ pub(super) async fn run(
                             route,
                             active_settings.clone(),
                             active_controls.clone(),
+                            bridge_controls.clone(),
                             defaults.clone(),
                             file,
                         )
@@ -138,7 +158,7 @@ pub(super) async fn run(
                         None
                     } else {
                         let mut scanner = scanner.lock().expect("question scanner mutex poisoned");
-                        Some(read_view(
+                        let mut view = read_view(
                             &store,
                             id,
                             activity,
@@ -147,8 +167,13 @@ pub(super) async fn run(
                             &mut scanner,
                             active_settings.as_ref(),
                             active_controls.as_ref(),
+                            can_preset,
                             epoch,
-                        )?)
+                        )?;
+                        if let Some(controls) = bridge_controls {
+                            view.thread["controls"] = controls;
+                        }
+                        Some(view)
                     };
                     Ok::<_, anyhow::Error>((view, stamp, defaults))
                 }).await??;
@@ -242,11 +267,18 @@ pub(super) async fn run(
                     let _ = command.reply.send(Outcome::Rejected("当前模式无法通过桌面工具代发".into()));
                     continue;
                 }
+                #[cfg(target_os = "linux")]
+                if let Some(view) = current.as_deref().filter(|v| v.can_bridge_permission())
+                    && let Some(outcome) = bridge.before(view, &command.kind).await
+                {
+                    let _ = command.reply.send(outcome);
+                    force_refresh = true;
+                    next_refresh = tokio::time::Instant::now();
+                    continue;
+                }
                 let outcome = match current.as_deref() {
                     Some(view) => execute_desktop_tools(
-                        &mut stream,
-                        &anchor,
-                        id,
+                        presets::Presets { desktop, stream: &mut stream, anchor: &anchor, id, updated },
                         view,
                         command.request,
                         command.kind,
@@ -374,6 +406,7 @@ fn read_view(
     scanner: &mut RolloutQuestionScanner,
     pending_settings: Option<&(String, String)>,
     pending_controls: Option<&Value>,
+    can_preset: bool,
     epoch: Uuid,
 ) -> Result<View> {
     let (mut thread, mut messages, requests, defaults) = if let Some(live_state) = live_state {
@@ -438,7 +471,9 @@ fn read_view(
     if let Some((model, effort)) = pending_settings {
         thread["model"] = json!(model);
         thread["reasoningEffort"] = json!(effort);
-    } else if route != Route::Observe && let Some(defaults) = defaults {
+    } else if route != Route::Observe
+        && let Some(defaults) = defaults
+    {
         if let Some(model) = defaults["model"].as_str() {
             thread["model"] = json!(model);
         }
@@ -446,7 +481,9 @@ fn read_view(
             thread["reasoningEffort"] = json!(effort);
         }
     }
-    thread["controls"] = if local_stdio {
+    thread["controls"] = if can_preset {
+        presets::controls(epoch, id, activity.updated_at, pending_controls)
+    } else if local_stdio {
         pending_controls.cloned().unwrap_or_else(|| {
             let mut controls = defaults
                 .map(app_server_tools::permission_from_resume)
@@ -485,22 +522,22 @@ fn read_view(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn execute_desktop_tools(
-    stream: &mut Stream,
-    anchor: &str,
-    id: Uuid,
+    mut context: presets::Presets<'_>,
     view: &View,
     request: Uuid,
     action: Action,
     pending_settings: &mut Option<(String, String, Option<Instant>)>,
     pending_controls: &mut Option<(Value, String)>,
 ) -> Outcome {
+    let id = context.id;
+    let anchor = context.anchor;
     match action {
+        Action::DelegatedFirstSend { .. } => context.first(view, request, action).await,
+        Action::Permission { input } if !view.app_server => {
+            context.change(view, &input, pending_controls).await
+        }
         Action::Permission { input } => {
-            if !view.app_server {
-                return Outcome::Rejected("工具代发不支持修改桌面权限".into());
-            }
             if settings::permission_request(view, &input).is_err() {
                 return Outcome::Rejected("会话权限已变化，请重新打开权限面板".into());
             }
@@ -545,7 +582,7 @@ async fn execute_desktop_tools(
             Outcome::Completed(None)
         }
         Action::Respond { response } => {
-            respond_async(stream, anchor, id, view, request, response).await
+            respond_async(context.stream, anchor, id, view, request, response).await
         }
         Action::Send { text, files, tools } => {
             if !tools.is_empty() {
@@ -554,16 +591,20 @@ async fn execute_desktop_tools(
             if view.thread["canSend"] != true {
                 return Outcome::Rejected("当前 Codex 会话暂不可发送".into());
             }
+            if !context.verify_send(view, pending_controls).await {
+                return Outcome::Rejected("无法复核会话预设，消息未发送，请重新确认权限".into());
+            }
             let model_override = pending_settings
                 .as_ref()
-                .map(|(m, e, _)| (m.clone(), e.clone()));
+                .map(|(m, e, _)| (m.as_str(), Some(e.as_str())));
             let outcome = send(
-                stream,
+                context.stream,
                 anchor,
                 id,
                 request,
                 Action::Send { text, files, tools },
-                model_override.as_ref(),
+                model_override,
+                pending_controls.is_some(),
             )
             .await;
             if matches!(outcome, Outcome::Completed(_)) {
@@ -576,7 +617,7 @@ async fn execute_desktop_tools(
         }
         Action::Steer { .. } => {
             if view.thread["canSteer"] == true {
-                send(stream, anchor, id, request, action, None).await
+                send(context.stream, anchor, id, request, action, None, false).await
             } else {
                 Outcome::Rejected("当前 Codex 会话暂不可追加指令".into())
             }
@@ -621,7 +662,8 @@ async fn send(
     id: Uuid,
     request: Uuid,
     action: Action,
-    model_override: Option<&(String, String)>,
+    model_override: Option<(&str, Option<&str>)>,
+    require_unloaded: bool,
 ) -> Outcome {
     let (text, files, expected) = match action {
         Action::Send { text, files, tools } if tools.is_empty() => (text, files, None),
@@ -647,7 +689,7 @@ async fn send(
         .await
         .is_ok_and(|activity| match expected.as_deref() {
             Some(turn) => activity.can_steer() && activity.active_turn.as_deref() == Some(turn),
-            None => activity.can_send,
+            None => activity.can_send && (!require_unloaded || activity.status == "notLoaded"),
         })
     {
         return Outcome::Rejected("未确认 Codex 当前会话可以发送，请刷新后重试".into());
@@ -657,7 +699,9 @@ async fn send(
         && let Some((model, effort)) = model_override
     {
         args["model"] = json!(model);
-        args["thinking"] = json!(effort);
+        if let Some(effort) = effort {
+            args["thinking"] = json!(effort);
+        }
     }
     let result = app_tools::call(stream, anchor, request, Tool::SendMessage, args).await;
     if result.is_ok_and(|value| value["threadId"] == json!(id)) {

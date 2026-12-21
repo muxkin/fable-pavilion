@@ -71,9 +71,18 @@ pub fn register_launcher() -> Result<()> {
     if icons_changed {
         fs::File::open(&theme)?.set_modified(std::time::SystemTime::now())?;
     }
-    let entry = format!(
+    let mut entry = format!(
         "[Desktop Entry]\nType=Application\nName={APP_NAME_EN}\nName[zh]={APP_NAME_ZH}\nExec={exec}\nIcon={APP_ID}\nTerminal=false\nStartupWMClass={APP_ID}\nCategories=Utility;\n"
     );
+    let plugin = Path::new(path)
+        .with_file_name("official-plugins")
+        .join("codex/agent-space-adapter-codex");
+    if plugin.is_file() {
+        let command = desktop_exec(plugin.to_str().context("无法表示 Codex 插件路径")?)?;
+        entry.push_str(
+            &include_str!("desktop_shell/shared-action.desktop.in").replace("@PLUGIN@", &command),
+        );
+    }
     let entry_changed = write_if_changed(
         &data.join(format!("applications/{APP_ID}.desktop")),
         entry.as_bytes(),

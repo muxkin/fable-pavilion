@@ -539,6 +539,7 @@ export default tsxComponent(function AgentWorkspace(_props: {
       backend,
       deviceId,
       threadId: view?.id,
+      controlSource: view?.controlSource,
       connected: active && stream,
       state: view?.controls,
       refresh: latestOperation
@@ -1499,7 +1500,12 @@ export default tsxComponent(function AgentWorkspace(_props: {
       sendPreparationError.value ||
       (!canCompose && !canOpenForSend && view?.reason) ||
       (unsupportedSendDraft && (fileReferences ? fileReferenceExtrasHint : textOnlySendHint)) ||
-      (view?.controlSource === 'delegated' && '由桌面工具代发，无法同步桌面输入框的权限。') ||
+      (view?.controlSource === 'delegated' &&
+        (view.controls?.permissionPreset
+          ? '由桌面工具代发。权限预设会影响此会话的后续回合。'
+          : view.controls?.permissionBridge
+            ? '由桌面工具代发，盾牌显示此会话的代发权限。'
+            : '由桌面工具代发，无法同步桌面输入框的权限。')) ||
       (view?.controlSource === 'standalone' && '由独立的 Codex 服务执行，权限与桌面分开设置。');
     const latestMessageAt = messages.reduce((max, m) => Math.max(max, m.createdAt ?? 0), 0);
     const staleFailedDelivery =
@@ -2186,6 +2192,7 @@ export default tsxComponent(function AgentWorkspace(_props: {
                             key={JSON.stringify([deviceId, backendId, view.id])}
                             id={view.id}
                             state={view.controls}
+                            controlSource={view.controlSource}
                             backend={backend}
                             plan={controlPlan ? !!view.controls?.plan : view.mode === 'plan'}
                             running={!!view.activeTurnId}

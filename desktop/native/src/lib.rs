@@ -10,6 +10,10 @@ mod conversations;
 mod codex;
 mod codex_backend;
 mod codex_goal;
+#[cfg(all(feature = "official-plugins", target_os = "linux"))]
+mod codex_launch;
+#[cfg(all(feature = "official-plugins", target_os = "linux"))]
+mod codex_bridge;
 mod codex_live;
 #[cfg(feature = "official-plugins")]
 mod codex_peer;
@@ -493,6 +497,22 @@ pub fn run_antigravity_plugin() -> Result<()> {
 #[cfg(feature = "official-plugins")]
 pub fn run_codex_plugin() -> Result<()> {
     install_tls()?;
+    #[cfg(target_os = "linux")]
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--launch-shared-desktop")) {
+        ensure!(env::args_os().len() == 2, "共享启动不接受其他参数");
+        return codex_launch::launch(false, false);
+    }
+    #[cfg(target_os = "linux")]
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--launch-permission-desktop"))
+    {
+        let full =
+            env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("--allow-full-access"));
+        ensure!(
+            env::args_os().len() == if full { 3 } else { 2 },
+            "权限启动参数无效"
+        );
+        return codex_launch::launch(true, full);
+    }
     Runtime::new()?.block_on(plugin_server::run_codex())
 }
 

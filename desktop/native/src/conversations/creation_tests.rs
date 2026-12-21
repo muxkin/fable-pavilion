@@ -68,3 +68,43 @@ fn separate_send_requires_a_capability_missing_from_desktop_create() {
         );
     }
 }
+
+#[test]
+fn delegated_permission_survives_the_creation_journal_and_plugin_wire() {
+    for id in [":workspace", ":read-only", ":danger-full-access"] {
+        let change =
+            create(json!({"permission":id,"projectId":"native","model":"test","thinking":"high"}));
+        let wire = serde_json::to_value(&change).unwrap();
+        assert_eq!(wire["Create"]["permission"], id);
+        let recovered: Change = serde_json::from_value(wire).unwrap();
+        let first = recovered.first_turn().unwrap();
+        assert_eq!(first.permission.as_deref(), Some(id));
+        assert_eq!(first.model.as_deref(), Some("test"));
+        assert_eq!(first.thinking.as_deref(), Some("high"));
+        assert_eq!(first.text, "first");
+    }
+    let ordinary = serde_json::to_value(create(json!({}))).unwrap();
+    assert!(ordinary["Create"].get("permission").is_none());
+}
+
+#[test]
+fn refuses_unrecognized_and_incompatible_creation_permissions() {
+    for options in [
+        json!({"permission":"custom"}),
+        json!({"skillIds":["s"]}),
+        json!({"pluginIds":["p"]}),
+        json!({"projectPath":"/work"}),
+    ] {
+        let mut body =
+            json!({"requestId":Uuid::new_v4(),"prompt":"first","permission":":workspace"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
+        assert!(
+            serde_json::from_value::<Request>(body)
+                .unwrap()
+                .parse("thread.create")
+                .is_err()
+        );
+    }
+}

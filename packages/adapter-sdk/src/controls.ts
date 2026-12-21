@@ -27,6 +27,11 @@ export interface ControlState {
   permission: string | null;
   goalRevision?: number;
   permissionRevision?: string;
+  /** A persisted permission for later turns, independent of the live composer. */
+  permissionPreset?: boolean;
+  /** Confirmed permissions of a loaded Desktop thread, separate from the composer. */
+  permissionBridge?: boolean;
+  bridgeFullAccess?: boolean;
   permissionDescription?: string;
   preset?: string | null;
   presetLocked?: boolean;

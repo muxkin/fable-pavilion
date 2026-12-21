@@ -60,7 +60,12 @@ async function buildDeb(stage, source, version, output) {
     await mkdir(join(stage, directory), { recursive: true });
     for (const file of files) await cp(join(source, file), join(stage, directory, file));
   }
-  await copyPlugins(source, join(stage, 'usr/lib/agent-space-native'));
+  const bundled = await copyPlugins(source, join(stage, 'usr/lib/agent-space-native'));
+  const codex = 'codex/agent-space-adapter-codex';
+  const sharedAction = bundled && existsSync(join(bundled, codex))
+    ? (await readFile('desktop/native/src/desktop_shell/shared-action.desktop.in', 'utf8'))
+        .replaceAll('@PLUGIN@', '/usr/lib/agent-space-native/official-plugins/' + codex)
+    : '';
   await writeFile(
     join(stage, 'DEBIAN/control'),
     `Package: agent-space-native
@@ -91,7 +96,7 @@ Icon=${appId}
 StartupWMClass=${appId}
 Terminal=false
 Categories=Utility;
-`,
+${sharedAction}`,
   );
   run('dpkg-deb', ['--root-owner-group', '-Zzstd', '--build', stage, output]);
 }

@@ -16,7 +16,9 @@ pub(crate) use desktop::{Desktop, Thread, native_text, native_user_text, ordered
 #[cfg(feature = "official-plugins")]
 pub(crate) fn delegated_input(tool: &Value, thread: &str) -> Option<String> {
     let name = tool["name"].as_str()?;
-    if tool["namespace"] != "codex_app" || !matches!(name, "create_thread" | "send_message_to_thread") {
+    if tool["namespace"] != "codex_app"
+        || !matches!(name, "create_thread" | "send_message_to_thread")
+    {
         return None;
     }
     let wrapper = tool["output"]
@@ -24,7 +26,8 @@ pub(crate) fn delegated_input(tool: &Value, thread: &str) -> Option<String> {
         .trim()
         .strip_prefix("<codex_delegation>")?
         .strip_suffix("</codex_delegation>")?;
-    let (source, mut wrapper) = delegation_field(wrapper, "<source_thread_id>", "</source_thread_id>")?;
+    let (source, mut wrapper) =
+        delegation_field(wrapper, "<source_thread_id>", "</source_thread_id>")?;
     if name == "send_message_to_thread" && source != thread {
         return None;
     }
@@ -77,6 +80,13 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tools: Vec<Value>,
     },
+    DelegatedFirstSend {
+        text: String,
+        files: Vec<Attachment>,
+        permission: String,
+        model: Option<String>,
+        thinking: Option<String>,
+    },
     FirstSend {
         text: String,
         files: Vec<Attachment>,
@@ -110,7 +120,7 @@ pub enum Action {
 impl Action {
     pub fn name(&self) -> &'static str {
         match self {
-            Self::Send { .. } | Self::FirstSend { .. } => "send",
+            Self::Send { .. } | Self::FirstSend { .. } | Self::DelegatedFirstSend { .. } => "send",
             Self::Steer { .. } => "steer",
             Self::Interrupt { .. } => "interrupt",
             Self::Settings { .. } => "settings",
@@ -179,6 +189,28 @@ impl View {
     #[cfg(feature = "official-plugins")]
     pub(crate) fn supports_controls(&self) -> bool {
         (!self.app_tools && self.is_open()) || self.app_server
+    }
+
+    #[cfg(feature = "official-plugins")]
+    pub(crate) fn can_bridge_permission(&self) -> bool {
+        self.app_tools
+            && !self.app_server
+            && self.thread["synchronized"] == true
+            && self.thread["controlSource"] == "delegated"
+            && matches!(
+                self.thread["runtimeStatus"].as_str(),
+                Some("idle" | "active")
+            )
+            && self.thread["controls"]["permissionBridge"] == true
+    }
+
+    pub(crate) fn can_preset_permission(&self) -> bool {
+        self.app_tools
+            && !self.app_server
+            && self.thread["controlSource"] == "delegated"
+            && self.thread["runtimeStatus"] == "notLoaded"
+            && self.thread["canSend"] == true
+            && self.thread["controls"]["permissionPreset"] == true
     }
 
     pub(crate) fn is_ready_to_continue(&self) -> bool {

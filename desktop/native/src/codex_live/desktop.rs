@@ -358,7 +358,10 @@ impl Action {
                     Outcome::Uncertain
                 }
             }
-            Self::Send { .. } | Self::FirstSend { .. } | Self::Goal { .. } => Outcome::Uncertain,
+            Self::Send { .. }
+            | Self::FirstSend { .. }
+            | Self::DelegatedFirstSend { .. }
+            | Self::Goal { .. } => Outcome::Uncertain,
             Self::Steer { expected, .. } => Outcome::Accepted(expected.clone()),
             Self::Interrupt { expected } => Outcome::Interrupted(
                 response["result"]["interruptedTurnId"]

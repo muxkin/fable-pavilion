@@ -49,5 +49,7 @@ cid=$("$container" run -d --network=none --volume "$scratch:/bundle:ro" "$image"
     assert.equal((await status.json()).phase, "setup");
 JS
   grep -Fx "Exec=\"/bundle/agent-space-native\"" /tmp/share/applications/org.agent-space.adapter.desktop
+  grep -Fx "Exec=\"/bundle/official-plugins/codex/agent-space-adapter-codex\" --launch-permission-desktop" /tmp/share/applications/org.agent-space.adapter.desktop
+  grep -Fx "Exec=\"/bundle/official-plugins/codex/agent-space-adapter-codex\" --launch-shared-desktop" /tmp/share/applications/org.agent-space.adapter.desktop
 '
 printf '%s\n' 'Static musl adapter opened browser settings in a container without a desktop session'

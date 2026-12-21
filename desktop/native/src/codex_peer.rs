@@ -5,8 +5,8 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
-pub trait Transport: AsyncRead + AsyncWrite + Send + Unpin {}
-impl<T: AsyncRead + AsyncWrite + Send + Unpin> Transport for T {}
+pub trait Transport: AsyncRead + AsyncWrite + Send + Unpin + std::any::Any {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin + std::any::Any> Transport for T {}
 pub type Stream = Box<dyn Transport>;
 
 #[derive(Clone)]

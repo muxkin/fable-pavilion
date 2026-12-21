@@ -17,6 +17,9 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod delegated_permissions;
+pub(crate) use delegated_permissions::PresetOperation;
+
 const CLIENT: &str = "pocket_reply_fork";
 const FIRST_TURN_CLIENT: &str = "agent_space_first_turn";
 const PROBE_CLIENT: &str = "agent_space_reply_probe";
@@ -61,6 +64,7 @@ impl Executable {
 #[derive(Clone, Copy, Default)]
 struct Capabilities {
     blank: bool,
+    presets: bool,
     fork: Option<bool>,
 }
 
@@ -311,6 +315,7 @@ async fn probe_executable(executable: &Path) -> Result<Capabilities> {
     else {
         return Ok(Capabilities {
             blank: false,
+            presets: false,
             fork: Some(false),
         });
     };
@@ -330,7 +335,17 @@ async fn probe_executable(executable: &Path) -> Result<Capabilities> {
     .and_then(Result::ok)
     .and_then(|result| cutoff_supported(&result, id, cutoff));
     server.finish(Duration::from_secs(1)).await;
-    Ok(Capabilities { blank: true, fork })
+    let presets = timeout(
+        Duration::from_secs(6),
+        delegated_permissions::probe(executable, &home, id),
+    )
+    .await
+    .is_ok_and(|r| r.is_ok());
+    Ok(Capabilities {
+        blank: true,
+        fork,
+        presets,
+    })
 }
 
 async fn probe_blank(executable: &Path, home: &Path) -> Result<Option<(AppServer, Uuid)>> {
@@ -606,6 +621,8 @@ while IFS= read -r message; do
       printf '{"id":2,"result":{"thread":{"id":"00000000-0000-0000-0000-000000000001","cwd":"%s"}}}\n' "$CODEX_HOME";;
     *'"method":"thread/name/set"'*)
       printf '{"id":3,"result":{}}\n';;
+    *'"method":"thread/resume"'*)
+      printf '{"id":2,"error":{"code":-32601}}\n';;
     *'"method":"thread/fork"'*)
       cutoff=$(printf '%s\n' "$message" | sed -n 's/.*"lastTurnId":"\([^"]*\)".*/\1/p')
       printf '{"id":4,"error":{"code":-32600,"message":"turn not found: %s"}}\n' "$cutoff";;
@@ -617,7 +634,11 @@ done
         assert!(service.supported());
         assert!(service.supports_blank());
         service.probe().await;
-        assert_eq!(fs::read_to_string(directory.path().join("probes"))?, ".\n");
+        assert!(!service.supports_presets());
+        assert_eq!(
+            fs::read_to_string(directory.path().join("probes"))?,
+            ".\n.\n"
+        );
 
         fs::write(&cli, "#!/bin/sh\nexit 1\n")?;
         service.probe().await;

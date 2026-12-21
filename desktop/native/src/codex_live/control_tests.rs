@@ -143,3 +143,168 @@ async fn queued_command_cannot_cross_connection_epochs() -> Result<()> {
     assert!(matches!(outcome.await?, Outcome::Rejected(_)));
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires an explicit CODEX_TEST_CLI, uses a disposable home and a simulated Desktop tool socket"]
+async fn delegated_presets_with_bundled_cli() -> Result<()> {
+    let dir = tempfile::tempdir_in("/tmp")?;
+    let home = dir.path();
+    fs::set_permissions(home, fs::Permissions::from_mode(0o700))?;
+    let cli = std::path::PathBuf::from(std::env::var("CODEX_TEST_CLI")?);
+    let service = crate::reply_fork::ReplyFork::new(None, Some(&cli));
+    service.probe().await;
+    assert!(service.supports_presets());
+    let Outcome::Completed(Some(id)) = service
+        .blank(
+            home,
+            json!({"cwd":home,"threadSource":"user","historyMode":"paginated"}),
+            "preset test",
+        )
+        .await
+    else {
+        anyhow::bail!("failed to persist test thread")
+    };
+    let socket = home.join("tools.sock");
+    let listener = UnixListener::bind(&socket)?;
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
+    let local = Local::open(
+        &Options {
+            control_mode: ControlMode::Delegated,
+            home: Some(home.into()),
+            app_tools: Some(socket),
+            executable: Some(std::env::current_exe()?),
+            cli: Some(cli),
+            ..Default::default()
+        },
+        false,
+        true,
+    )?;
+    let (status, current) = watch::channel("notLoaded");
+    let (tx, mut sent) = mpsc::channel(4);
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            while let Ok(frame) = read_frame(&mut stream).await {
+                let result = if frame["method"] == "tools/list" {
+                    json!({"tools":[{"namespace":"codex_app","name":"read_thread"},{"namespace":"codex_app","name":"send_message_to_thread"}]})
+                } else {
+                    let args = &frame["params"]["arguments"];
+                    assert_eq!(args["threadId"], json!(id));
+                    let value = match frame["params"]["tool"].as_str().unwrap() {
+                        "read_thread" => {
+                            json!({"schemaVersion":1,"thread":{"kind":"codex","hostId":"local","id":id,"status":{"type":*current.borrow()}}})
+                        }
+                        "send_message_to_thread" => {
+                            tx.send(args.clone()).await.unwrap();
+                            json!({"threadId":id})
+                        }
+                        other => panic!("unexpected tool {other}"),
+                    };
+                    json!({"success":true,"contentItems":[{"type":"inputText","text":value.to_string()}]})
+                };
+                let reply = serde_json::to_vec(&json!({"id":frame["id"],"result":result})).unwrap();
+                stream.write_u32_le(reply.len() as u32).await.unwrap();
+                stream.write_all(&reply).await.unwrap();
+            }
+        }
+    });
+    assert!(local.refresh().await.delegated_permissions);
+    let live = local.subscribe(id).unwrap();
+    let mut rx = live.view.clone();
+    let view = timeout(Duration::from_secs(5), rx.wait_for(Option::is_some))
+        .await??
+        .clone()
+        .unwrap();
+    assert!(view.can_preset_permission());
+    assert!(!view.supports_controls());
+    let action = Action::DelegatedFirstSend {
+        text: "first".into(),
+        files: vec![],
+        permission: ":workspace".into(),
+        model: Some("test".into()),
+        thinking: Some("high".into()),
+    };
+    let outcome = live.execute(action, Uuid::new_v4(), view.epoch).await;
+    assert!(
+        matches!(outcome, Outcome::Completed(None)),
+        "{}",
+        serde_json::to_string(&outcome)?
+    );
+    assert_eq!(
+        sent.recv().await.unwrap(),
+        json!({"hostId":"local","threadId":id,"prompt":"first","model":"test","thinking":"high"})
+    );
+    let change = |v: &View| Action::Permission {
+        input: json!({"action":"permission","value":":read-only","expected":v.thread["controls"]["permission"],"expectedRevision":v.thread["controls"]["permissionRevision"]}),
+    };
+    let latest = rx.borrow().clone().unwrap();
+    assert!(matches!(
+        live.execute(change(&latest), Uuid::new_v4(), latest.epoch)
+            .await,
+        Outcome::Completed(None)
+    ));
+    let saved = timeout(
+        Duration::from_secs(4),
+        rx.wait_for(|v| {
+            v.as_ref()
+                .is_some_and(|v| v.thread["controls"]["permission"] == ":read-only")
+        }),
+    )
+    .await??
+    .clone()
+    .unwrap();
+    assert!(matches!(
+        live.execute(change(&latest), Uuid::new_v4(), latest.epoch)
+            .await,
+        Outcome::Rejected(_)
+    ));
+    service
+        .preset(
+            home,
+            id,
+            ":read-only",
+            crate::reply_fork::PresetOperation::Verify,
+        )
+        .await?;
+    // Even a successful change elsewhere must not permit a send with unexpected privileges.
+    service
+        .preset(
+            home,
+            id,
+            ":workspace",
+            crate::reply_fork::PresetOperation::Change,
+        )
+        .await?;
+    let message = Action::Send {
+        text: "blocked".into(),
+        files: vec![],
+        tools: vec![],
+    };
+    assert!(matches!(
+        live.execute(message, Uuid::new_v4(), saved.epoch).await,
+        Outcome::Rejected(_)
+    ));
+    assert!(sent.try_recv().is_err());
+    status.send("idle")?;
+    assert!(matches!(
+        live.execute(change(&saved), Uuid::new_v4(), saved.epoch)
+            .await,
+        Outcome::Rejected(_)
+    ));
+    let loaded = timeout(
+        Duration::from_secs(4),
+        rx.wait_for(|v| {
+            v.as_ref()
+                .is_some_and(|v| v.thread["runtimeStatus"] == "idle")
+        }),
+    )
+    .await??
+    .clone()
+    .unwrap();
+    assert!(!loaded.can_preset_permission());
+    assert!(loaded.thread["controls"]["permission"].is_null());
+    assert_eq!(loaded.thread["canSend"], true);
+    assert!(sent.try_recv().is_err());
+    server.abort();
+    Ok(())
+}
