@@ -1,3 +1,4 @@
+import { apiRequestsPerMinute, memoryRateLimit } from './rate-limits.js';
 import type { MessagingHttp, MessagingReply, MessagingRequest } from './http.js';
 import { CallStore, callId, type CallIceConfig } from './calls.js';
 import { scrypt } from 'node:crypto';
@@ -22,7 +23,7 @@ import { hostIdSchema, laneSchema, routeSchema } from '../../shared/relay-protoc
 import { assertEncryptedDatabase } from './encryption-state.js';
 import { attachmentMime } from './media.js';
 import { interactionInput, interactionResponse } from './interaction.js';
-import type { ChatUser } from '../../shared/messaging.js';
+import type { ChatUser, MessagingUsage } from '../../shared/messaging.js';
 import {
   SELECTION_TRANSLATION_LANGUAGES,
   SELECTION_TRANSLATION_MAX_LENGTH,
@@ -94,6 +95,7 @@ export interface MessagingConfig {
   push?: PushConfig;
   adminUserIds?: ReadonlySet<string>;
   runtime?: 'cloudflare' | 'node';
+  messagingUsage?: () => MessagingUsage;
 }
 
 /** Shared account/message routes; each provider supplies its HTTP and persistence adapters. */
@@ -113,21 +115,11 @@ export async function registerMessaging(app: MessagingHttp, config: MessagingCon
     store.close();
     throw error;
   }
-  const limits = new Map<string, { count: number; expires: number }>();
+  const takeIp = memoryRateLimit();
   const waiters = new Map<string, Set<() => void>>();
   let hashing = 0,
     closing = false;
-  const take =
-    config.take ??
-    ((key: string, max: number) => {
-      const now = Date.now();
-      for (const [key, value] of limits) if (value.expires <= now) limits.delete(key);
-      const item = limits.get(key) ?? { count: 0, expires: now + 60_000 };
-      if (item.count >= max || (!limits.has(key) && limits.size >= 20_000))
-        throw new ChatError(429, '操作过于频繁，请稍后再试');
-      item.count++;
-      limits.set(key, item);
-    });
+  const take = config.take ?? memoryRateLimit();
   const hash = async (value: string, salt: string) => {
     if (hashing >= (config.maxHashing ?? 4)) throw new ChatError(429, '登录服务繁忙，请稍后再试');
     hashing++;
@@ -347,7 +339,7 @@ export async function registerMessaging(app: MessagingHttp, config: MessagingCon
     } catch {
       throw new ChatError(400, '请求地址无效');
     }
-    take(`ip:${address}`, 2400);
+    takeIp(address, apiRequestsPerMinute);
     if (/\/(login|register|agents\/register)$/.test(req.url.split('?')[0])) take(`auth:${address}`, 15);
     if (Number(req.headers['content-length'] ?? 0) > 11 * 1024 * 1024) throw new ChatError(413, '消息过大');
   });
@@ -853,6 +845,7 @@ export async function registerMessaging(app: MessagingHttp, config: MessagingCon
     const activeDesktops = allDesktops ? allDesktops.filter((d) => d.revokedAt === null).length : 0;
     return {
       ...base,
+      ...(config.messagingUsage ? { messagingUsage: config.messagingUsage() } : {}),
       ...(config.runtime ? { runtime: config.runtime } : {}),
       policy: {
         registrationEnabled: config.registrationEnabled !== false,

@@ -1,3 +1,4 @@
+import { scheduleAlarm } from './alarm.js';
 import { DurableObject } from 'cloudflare:workers';
 import { callIceConfig } from '../server/messaging/calls.js';
 import { translationProvider } from '../server/messaging/translation.js';
@@ -16,6 +17,15 @@ import type { RelayAccount } from '../shared/resources.js';
 
 export class MessagingHub extends DurableObject<Env> {
   private store: MessagingStore;
+  private usage = {
+    since: Date.now(),
+    requests: 0,
+    syncRequests: 0,
+    alarmsSet: 0,
+    relayFrames: 0,
+    relayBytes: 0,
+    relayWrites: 0,
+  };
   private app = new WorkerMessagingHttp();
   private ready: Promise<void>;
   private objects: R2MessagingObjects;
@@ -51,6 +61,7 @@ export class MessagingHub extends DurableObject<Env> {
         migrateAccount: (fromId, toId) => relay().migrateDesktopAccount(fromId, toId),
       },
       runtime: 'cloudflare',
+      messagingUsage: () => ({ ...this.usage, sqlRowsWritten: db.rowsWritten }),
       humanContacts: env.POCKET_IM_HUMAN_CONTACTS === 'true',
       adminUserIds: parseAdminUserIds(env.POCKET_ADMIN_UIDS),
       translate: translationProvider(env),
@@ -89,6 +100,9 @@ export class MessagingHub extends DurableObject<Env> {
     this.store.calls?.expire();
   }
   private async schedule() {
+    if (await scheduleAlarm(this.ctx.storage, () => this.nextDeadline())) this.usage.alarmsSet++;
+  }
+  private nextDeadline() {
     const db = this.store.db;
     const streamRow = db
       .prepare("SELECT min(updated_at)+120001 AS deadline FROM im_messages WHERE state='streaming'")
@@ -127,14 +141,14 @@ export class MessagingHub extends DurableObject<Env> {
     ]
       .filter((v) => v !== null && v !== undefined)
       .map(Number);
-    if (deadlines.length)
-      await this.ctx.storage.setAlarm(Math.max(Date.now() + 1000, Math.min(...deadlines)));
-    else await this.ctx.storage.deleteAlarm();
+    return deadlines.length ? Math.max(Date.now() + 1000, Math.min(...deadlines)) : null;
   }
   async fetch(request: Request) {
     if (!this.origins.has(new URL(request.url).origin) || !request.headers.get('CF-Connecting-IP'))
       return new Response('Forbidden', { status: 403 });
     await this.ready;
+    this.usage.requests++;
+    if (new URL(request.url).pathname === '/api/im/sync') this.usage.syncRequests++;
     this.maintain();
     try {
       return await this.app.fetch(request);
@@ -160,12 +174,18 @@ export class MessagingHub extends DurableObject<Env> {
     if (!this.store.resources) throw Error('Resource policy not configured');
     return this.store.resources.redeemRelay(token, host, route, lane);
   }
-  async consumeRelay(account: RelayAccount, bytes: number) {
+  async consumeRelay(account: RelayAccount, bytes: number | number[]) {
     await this.ready;
     try {
       if (!this.store.resources) throw Error('Resource policy not configured');
-      await this.store.resources.consumeRelay(account, bytes);
-      return { ok: true as const };
+      const sizes = Array.isArray(bytes) ? bytes : [bytes];
+      const result = await this.store.resources.consumeRelayFrames(account, sizes);
+      const accepted = result.ok ? sizes.length : (result.accepted ?? 0);
+      const total = sizes.slice(0, accepted).reduce((sum, size) => sum + size, 0);
+      this.usage.relayFrames += accepted;
+      this.usage.relayBytes += total;
+      if (total) this.usage.relayWrites++;
+      return result;
     } catch (error) {
       return {
         ok: false as const,

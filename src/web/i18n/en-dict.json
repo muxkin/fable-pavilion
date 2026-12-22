@@ -1,4 +1,10 @@
 {
+  "消息服务用量": "Messaging service usage",
+  "本次唤醒后累计，休眠或重启后清零，不含其他服务的用量。": "Since this instance woke up. Resets on hibernation or restart. Excludes other services.",
+  "API 请求 / 其中同步请求": "API requests / sync requests",
+  "SQL 写入行数 / 定时器设置次数": "SQL rows written / alarms set",
+  "中继计费帧数 / 记账写入次数": "Metered relay frames / ledger writes",
+  "中继计费流量": "Metered relay traffic",
   "- 说明：云端仅保留近 7 天记录，本导出合并了本机缓存与云端可用消息。": "- Note: Only the last 7 days are retained in the cloud; this export merges local cache with available cloud messages.",
   ",\n                      body:\n                        target.id === user.value?.id\n                          ? '将吊销除当前管理台浏览器以外的所有会话。'\n                          :": ",\n                      body:\n                        target.id === user.value?.id\n                          ? 'This will revoke all sessions except the current Admin Console browser.'\n                          :",
   ", 'DELETE');\n              await reload();\n            }}\n          >\n            {() =>\n              target.value === 'others'\n                ? '其他设备需要重新登录。'\n                :": ", 'DELETE');\n              await reload();\n            }}\n          >\n            {() =>\n              target.value === 'others'\n                ? 'Other devices will need to sign in again.'\n                :",

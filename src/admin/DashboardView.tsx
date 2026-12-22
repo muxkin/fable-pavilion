@@ -28,6 +28,7 @@ export const DashboardView = tsxComponent(function DashboardView(_props: {
     const stickerPct = totalMediaBytes ? (overview.stickers.bytes / totalMediaBytes) * 100 : 0;
     const avatarPct = totalMediaBytes ? (overview.avatars.bytes / totalMediaBytes) * 100 : 0;
 
+    const usage = overview.messagingUsage;
     const series = overview.dailyActivity;
     const values = series.map((d) =>
       metric.value === 'messages' ? d.messages : metric.value === 'files' ? d.files : d.newUsers,
@@ -133,6 +134,24 @@ export const DashboardView = tsxComponent(function DashboardView(_props: {
             </div>
           </button>
         </div>
+
+        {usage && (
+          <section class="adm-card">
+            <div class="adm-card-head">
+              <div>
+                <h2>消息服务用量</h2>
+                <p class="adm-muted">本次唤醒后累计，休眠或重启后清零，不含其他服务的用量。</p>
+              </div>
+              <span class="adm-badge">{formatDateTime(usage.since)}</span>
+            </div>
+            <dl class="adm-kv-list">
+              <div><dt>API 请求 / 其中同步请求</dt><dd>{formatNumber(usage.requests)} / {formatNumber(usage.syncRequests)}</dd></div>
+              <div><dt>SQL 写入行数 / 定时器设置次数</dt><dd>{formatNumber(usage.sqlRowsWritten)} / {formatNumber(usage.alarmsSet)}</dd></div>
+              <div><dt>中继计费帧数 / 记账写入次数</dt><dd>{formatNumber(usage.relayFrames)} / {formatNumber(usage.relayWrites)}</dd></div>
+              <div><dt>中继计费流量</dt><dd>{formatBytes(usage.relayBytes)}</dd></div>
+            </dl>
+          </section>
+        )}
 
         {/* Main 2-column grid */}
         <div class="adm-two-col">

@@ -1,3 +1,4 @@
+import { scheduleAlarm } from './alarm.js';
 import { DurableObject } from 'cloudflare:workers';
 import { RelayCore, relayLimits, type RelaySession } from '../server/relay-core.js';
 import type { Env } from './env.js';
@@ -81,10 +82,20 @@ export class RelayHub extends DurableObject<Env> {
         },
         replaceRoutes: (host, routes) =>
           ctx.storage.transactionSync(() => {
-            ctx.storage.sql.exec('DELETE FROM routes WHERE host=?', host);
-            for (const r of routes)
-              ctx.storage.sql.exec(
-                'INSERT OR REPLACE INTO routes VALUES (?,?,?,?)',
+            const next = new Map(routes.map((route) => [route.ticket, route]));
+            const sql = ctx.storage.sql;
+            for (const row of sql
+              .exec('SELECT ticket,expires,peer FROM routes WHERE host=?', host)
+              .toArray()) {
+              const ticket = String(row.ticket);
+              const route = next.get(ticket);
+              if (!route) sql.exec('DELETE FROM routes WHERE host=? AND ticket=?', host, ticket);
+              else if (row.expires === route.expires && row.peer === (route.peerId ?? null))
+                next.delete(ticket);
+            }
+            for (const r of next.values())
+              sql.exec(
+                'INSERT INTO routes VALUES (?,?,?,?) ON CONFLICT(host,ticket) DO UPDATE SET expires=excluded.expires,peer=excluded.peer',
                 host,
                 r.ticket,
                 r.expires,
@@ -99,7 +110,8 @@ export class RelayHub extends DurableObject<Env> {
       env.POCKET_LAGO_URL
         ? {
             redeemRelay: (...args) => this.billing().redeemRelay(...args),
-            consumeRelay: (account, bytes) => this.billing().consumeRelay(account, bytes),
+            consumeRelay: (account, sizes) =>
+              this.billing().consumeRelay(account, sizes.length === 1 ? sizes[0] : sizes),
           }
         : undefined,
     );
@@ -138,15 +150,14 @@ export class RelayHub extends DurableObject<Env> {
   private data(ws: WebSocket): RelaySession {
     return ws.deserializeAttachment() as RelaySession;
   }
-  private async schedule() {
-    const pending = this.sockets()
-      .map((ws) => this.data(ws))
-      .filter((a) => a.kind === 'pending');
-    if (!pending.length) {
-      await this.ctx.storage.deleteAlarm();
-      return;
-    }
-    await this.ctx.storage.setAlarm(Math.min(...pending.map((a) => a.deadline)));
+  private schedule() {
+    return scheduleAlarm(this.ctx.storage, () => {
+      const deadlines = this.sockets()
+        .map((ws) => this.data(ws))
+        .filter((a) => a.kind === 'pending')
+        .map((a) => a.deadline);
+      return deadlines.length ? Math.min(...deadlines) : null;
+    });
   }
   async fetch(request: Request) {
     const url = new URL(request.url);
@@ -168,7 +179,7 @@ export class RelayHub extends DurableObject<Env> {
       pending = sockets.filter((ws) => this.data(ws).kind === 'pending');
     // Keep quota windows through hibernation. Active pending IPs must retain their failure counts.
     for (const row of this.ctx.storage.sql.exec('SELECT ip FROM sources WHERE reset<=?', now)) {
-      if (!pending.some((ws) => this.data(ws).ip === row.ip))
+      if (row.ip !== ip && !pending.some((ws) => this.data(ws).ip === row.ip))
         this.ctx.storage.sql.exec('DELETE FROM sources WHERE ip=?', row.ip);
     }
     const sql = this.ctx.storage.sql;
@@ -176,15 +187,16 @@ export class RelayHub extends DurableObject<Env> {
     if (!source) {
       if (Number(sql.exec('SELECT count(*) AS n FROM sources').one().n) >= relayLimits.trackedIps)
         return new Response('Too many sources', { status: 429 });
-      sql.exec('INSERT INTO sources VALUES (?,0,0,?)', ip, now + 60_000);
+      sql.exec('INSERT INTO sources VALUES (?,1,0,?)', ip, now + 60_000);
       source = { attempts: 0, failures: 0, reset: now + 60_000 };
     } else if (Number(source.reset) <= now) {
-      sql.exec('UPDATE sources SET attempts=0, failures=0, reset=? WHERE ip=?', now + 60_000, ip);
+      sql.exec('UPDATE sources SET attempts=1, failures=0, reset=? WHERE ip=?', now + 60_000, ip);
       source.attempts = source.failures = 0;
+    } else {
+      if (Number(source.attempts) >= relayLimits.attemptsPerMinute)
+        return new Response('Rate limited', { status: 429 });
+      sql.exec('UPDATE sources SET attempts=attempts+1 WHERE ip=?', ip);
     }
-    if (Number(source.attempts) >= relayLimits.attemptsPerMinute)
-      return new Response('Rate limited', { status: 429 });
-    sql.exec('UPDATE sources SET attempts=attempts+1 WHERE ip=?', ip);
     if (
       Number(source.failures) >= relayLimits.failuresPerMinute ||
       sockets.length >= relayLimits.connections ||

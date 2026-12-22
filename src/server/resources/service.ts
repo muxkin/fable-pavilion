@@ -1,3 +1,4 @@
+import { relayBatchLimit, type RelayCharge } from '../../shared/resources.js';
 import { createHash, randomBytes } from 'node:crypto';
 import type {
   ResourcePolicy,
@@ -153,7 +154,15 @@ export class ResourceService {
     return account;
   }
   async consumeRelay(account: RelayAccount, bytes: number) {
-    if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > 65536)
+    const result = await this.consumeRelayFrames(account, [bytes]);
+    if (!result.ok) throw new ResourceError(429, result.reason);
+  }
+  async consumeRelayFrames(account: RelayAccount, sizes: number[]): Promise<RelayCharge> {
+    if (
+      !sizes.length ||
+      sizes.length > relayBatchLimit ||
+      sizes.some((bytes) => !Number.isSafeInteger(bytes) || bytes < 0 || bytes > 65536)
+    )
       throw new ResourceError(400, '无效流量大小');
     const session = this.store.db
       .prepare('SELECT user_id FROM im_sessions WHERE hash=? AND expires_at>?')
@@ -162,7 +171,7 @@ export class ResourceService {
       throw new ResourceError(401, '账户会话已失效');
     const policy = await this.prepare(account.ownerId),
       period = resourceMonth(this.now(), policy.timeZone).key;
-    this.store.transaction(() => {
+    return this.store.transaction<RelayCharge>(() => {
       // A policy refresh can yield; logout must still revoke the waiting frame.
       const current = this.store.db
         .prepare('SELECT user_id FROM im_sessions WHERE hash=? AND expires_at>?')
@@ -173,13 +182,23 @@ export class ResourceService {
         .prepare("SELECT used FROM resource_usage WHERE owner_id=? AND resource='relay_bytes' AND period=?")
         .get(account.ownerId, period);
       const used = Number(row?.used ?? 0);
-      if (used + bytes > policy.relayBytes || (!bytes && used >= policy.relayBytes))
-        throw new ResourceError(429, '本月中转流量已用完，将于下月恢复');
-      this.store.db
-        .prepare(
-          "INSERT INTO resource_usage VALUES (?,'relay_bytes',?,?) ON CONFLICT(owner_id,resource,period) DO UPDATE SET used=excluded.used",
-        )
-        .run(account.ownerId, period, used + bytes);
+      let total = used,
+        accepted = 0;
+      for (const bytes of sizes) {
+        if (total >= policy.relayBytes || bytes > policy.relayBytes - total) break;
+        total += bytes;
+        accepted++;
+      }
+      // Ticket redemption validates a session with zero bytes. Do not rewrite the ledger.
+      if (total !== used)
+        this.store.db
+          .prepare(
+            "INSERT INTO resource_usage VALUES (?,'relay_bytes',?,?) ON CONFLICT(owner_id,resource,period) DO UPDATE SET used=excluded.used",
+          )
+          .run(account.ownerId, period, total);
+      return accepted === sizes.length
+        ? { ok: true }
+        : { ok: false, accepted, reason: '本月中转流量已用完，将于下月恢复' };
     });
   }
 }

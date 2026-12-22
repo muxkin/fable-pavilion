@@ -228,10 +228,9 @@ export async function buildRelay(config: RelayConfig) {
     messagingStore.resources
       ? {
           redeemRelay: (...args) => messagingStore.resources!.redeemRelay(...args),
-          consumeRelay: async (account, bytes) => {
+          consumeRelay: async (account, sizes) => {
             try {
-              await messagingStore.resources!.consumeRelay(account, bytes);
-              return { ok: true };
+              return await messagingStore.resources!.consumeRelayFrames(account, sizes);
             } catch (error) {
               return { ok: false, reason: relayResourceFailure(error) };
             }

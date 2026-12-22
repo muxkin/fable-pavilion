@@ -1,3 +1,4 @@
+import { serviceRetryDelay } from '../service-retry';
 import {
   defineComponent,
   inject,
@@ -248,7 +249,8 @@ export const MessagingProvider = defineComponent({
               if (!navigator.onLine) session.connectionError = '当前离线，联网后会自动补齐消息';
               else if (failures >= 2) session.connectionError = '正在恢复消息同步，已有记录仍可查看';
               recovering = true;
-              await pause(Math.min(1000 * 2 ** (failures - 1), 10000));
+              const busy = e instanceof MessagingError && (e.status === 429 || e.status >= 500);
+              await pause(serviceRetryDelay(failures - 1, 1000, 10000, busy));
             } finally {
               // Release combined-signal listeners as soon as this polling cycle finishes.
               request.abort();

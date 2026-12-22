@@ -453,3 +453,26 @@ it('keeps successful decrypted exports when another file fails and reports failu
   expect(names.every((name) => !name.includes('../'))).toBe(true);
   expect(names).toContain('export-errors.json');
 });
+
+it('commits exactly one write for a burst, stops at the first over-limit frame and skips zero-byte writes', async () => {
+  const { store, a, resources, provider } = fixture();
+  const session = store.issueSession(a.id);
+  const grant = await resources.issueRelay(a.id, session.token, 'host', 'route', 'control');
+  const account = await resources.redeemRelay(grant.token, 'host', 'route', 'control');
+  expect(store.db.prepare('SELECT count(*) AS n FROM resource_usage').get()!.n).toBe(0);
+  const changes = () => Number(store.db.prepare('SELECT total_changes() AS n').get()!.n);
+  const before = changes();
+  expect(await resources.consumeRelayFrames(account, [1, 2, 3, 3, 2, 1])).toMatchObject({
+    ok: false,
+    accepted: 4,
+  });
+  expect(changes() - before).toBe(1);
+  expect((await new ResourceService(store, provider).status(a.id)).relay.used).toBe(9);
+  for (const sizes of [[1, -1], [0, 65537], [], Array(65).fill(1)]) {
+    await expect(resources.consumeRelayFrames(account, sizes)).rejects.toThrow('无效');
+  }
+  await resources.consumeRelay(account, 1);
+  expect((await resources.status(a.id)).relay.used).toBe(10);
+  store.logout(session.token);
+  await expect(resources.consumeRelayFrames(account, [1, 2])).rejects.toThrow('会话');
+});

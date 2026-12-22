@@ -3,12 +3,13 @@ import type { MessagingDatabase } from '../server/messaging/database.js';
 
 export class DurableDatabase implements MessagingDatabase {
   private depth = 0;
+  rowsWritten = 0;
   constructor(private storage: DurableObjectStorage) {}
   get isTransaction() {
     return this.depth > 0;
   }
   exec(sql: string) {
-    this.storage.sql.exec(sql);
+    this.rowsWritten += this.storage.sql.exec(sql).rowsWritten;
   }
   prepare(sql: string) {
     const query = (values: SQLInputValue[]) =>
@@ -34,7 +35,9 @@ export class DurableDatabase implements MessagingDatabase {
       all: (...values: SQLInputValue[]) => query(values).toArray().map(row),
       run: (...values: SQLInputValue[]) => {
         // Exhaust the cursor before reading connection-local change metadata.
-        query(values).toArray();
+        const cursor = query(values);
+        cursor.toArray();
+        this.rowsWritten += cursor.rowsWritten;
         const r = this.storage.sql.exec('SELECT changes() AS changes, last_insert_rowid() AS id').one();
         return { changes: Number(r.changes), lastInsertRowid: Number(r.id) };
       },

@@ -1,3 +1,4 @@
+import { serviceRetryDelay } from './service-retry';
 import { browserId } from './browser-id';
 import { watchNetworkDetails, type NetworkDetails, type LinkTraffic } from './network-telemetry';
 import { DEFAULT_BACKEND, conversationKey, type BackendInfo, type ModelChoice } from '../shared/backends';
@@ -295,7 +296,12 @@ export class DeviceSession {
       window.addEventListener('online', this.wake);
       document.addEventListener('visibilitychange', this.wake);
       window.addEventListener('pageshow', this.wake);
-      setInterval(() => void this.measureNetwork(), 20000);
+      let hiddenTicks = 0;
+      setInterval(() => {
+        if (document.visibilityState === 'hidden' && !this.direct && ++hiddenTicks < 2) return;
+        hiddenTicks = 0;
+        void this.measureNetwork();
+      }, 20000);
     }
     return this.host;
   }
@@ -721,14 +727,17 @@ export class DeviceSession {
     return attempt;
   }
   private async connectControl() {
+    let busy = false;
     const generation = this.generation;
     try {
       await this.relay('control');
       if (generation !== this.generation) return;
       this.offlineSince = undefined;
       this.attempt = 0;
-      this.schedulePeer();
+      this.schedulePeer(0);
     } catch (error) {
+      busy = error instanceof RelayUpgradeError ||
+        (error instanceof RpcError && (error.status === 429 || error.status >= 500));
       if (generation === this.generation)
         this.metrics.fallback = error instanceof Error ? error.message : '电脑离线或中继暂不可用';
     } finally {
@@ -737,7 +746,7 @@ export class DeviceSession {
         if (this.running && !this.links.get('relay:control'))
           this.retry = setTimeout(
             () => void this.connect(),
-            Math.min(15000, 500 * 2 ** this.attempt++ * (1 + Math.random() * 0.2)),
+            serviceRetryDelay(this.attempt++, 500, 15000, busy),
           );
         this.changed();
       }
@@ -811,8 +820,9 @@ export class DeviceSession {
                   body: JSON.stringify({ hostId, lane, ticket }),
                   signal,
                 });
-                const result = await response.json();
+                const result = await response.json().catch(() => ({}));
                 if (!response.ok) throw new RpcError(result.error ?? '请先登录后使用中转', response.status);
+                if (typeof result.token !== 'string') throw new RpcError('资源服务暂不可用', 503);
                 resourceToken = result.token;
               }
               stage = 'relay-join';
@@ -1344,7 +1354,8 @@ export class DeviceSession {
     if (!relay || this.pc || !host || !identity) return;
     const auth = this.auth();
     const ready = await relay.ready;
-    if (this.host !== host || this.pc || !ready.p2p.enabled || !globalThis.RTCPeerConnection) return;
+    if (this.host !== host || this.pc || relay !== this.links.get('relay:control') || relay.closed ||
+        !ready.p2p.enabled || !globalThis.RTCPeerConnection) return;
     const start = performance.now();
     this.metrics.directAttempts++;
     let pc: RTCPeerConnection;
@@ -1480,7 +1491,7 @@ export class DeviceSession {
     if (type === 'file') data = { backendId, ...data };
     if (!this.online) await this.connect();
     if (generation !== this.generation) throw new RpcError('电脑已切换，请重试', 0);
-    if (bulk && !this.links.get('direct:bulk')) await this.relay('bulk');
+    if (bulk && !this.directBulk) await this.relay('bulk');
     if (generation !== this.generation) throw new RpcError('电脑已切换，请重试', 0);
     const link = this.link(bulk ? 'bulk' : 'control');
     const extended =

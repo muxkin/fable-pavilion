@@ -348,7 +348,8 @@ export class MessagingStore {
          origin=COALESCE(NULLIF(excluded.origin,''),im_login_devices.origin),
          last_active_at=excluded.last_active_at
        WHERE ? OR im_login_devices.last_active_at IS NULL OR im_login_devices.last_active_at<?
-         OR im_login_devices.ip IS NULL OR im_login_devices.platform IS NULL`,
+         OR (im_login_devices.ip IS NULL AND NULLIF(excluded.ip,'') IS NOT NULL)
+         OR (im_login_devices.platform IS NULL AND NULLIF(excluded.platform,'') IS NOT NULL)`,
       )
       .run(
         randomUUID(),

@@ -1,3 +1,4 @@
+import { RelayQueue } from './relay-queue.js';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { peerIdFromString } from '@libp2p/peer-id';
 import { z } from 'zod';
@@ -11,7 +12,7 @@ import {
   type RelayRoute,
 } from '../shared/relay-protocol.js';
 import type { Lane } from '../shared/secure-channel.js';
-import type { RelayAccount } from '../shared/resources.js';
+import type { RelayAccount, RelayCharge } from '../shared/resources.js';
 import { ResourceError } from './resources/service.js';
 
 const desktopRevoked = 'Desktop authorization revoked';
@@ -24,7 +25,6 @@ export const relayLimits = {
   failuresPerMinute: 64,
   trackedIps: 8192,
 };
-const bufferLimit = 2 * 1024 * 1024;
 export interface RelaySession {
   id: string;
   ip: string;
@@ -48,7 +48,7 @@ export interface RelayStorage {
 }
 export interface RelayResources {
   redeemRelay(token: string, host: string, route: string, lane: string): Promise<RelayAccount>;
-  consumeRelay(account: RelayAccount, bytes: number): Promise<{ ok: true } | { ok: false; reason: string }>;
+  consumeRelay(account: RelayAccount, sizes: number[]): Promise<RelayCharge>;
 }
 /** Runtime adapters own I/O and state persistence; all protocol decisions live in RelayCore. */
 export interface RelayRuntime<S> {
@@ -89,7 +89,7 @@ export const relayResourceFailure = (error: unknown) =>
   error instanceof ResourceError ? error.message : '资源服务暂不可用';
 
 export class RelayCore<S> {
-  private queues = new Map<string, { work: Promise<void>; bytes: number }>();
+  private queues = new RelayQueue();
   constructor(
     private runtime: RelayRuntime<S>,
     private storage: RelayStorage,
@@ -176,49 +176,68 @@ export class RelayCore<S> {
     const a = this.runtime.data(socket);
     return !a.closed && this.runtime.isOpen(socket) && a.deadline > Date.now();
   }
-  private async charge(socket: S, bytes: number) {
-    if (!this.resources) return true;
-    const account = this.runtime.data(socket).account;
-    if (!account) {
-      this.close(socket, 1008, '请重新登录后连接中转');
-      return false;
-    }
-    try {
-      const result = await this.resources.consumeRelay(account, bytes);
-      if (!result.ok) {
-        this.close(socket, 1008, result.reason);
-        return false;
+  private async forward(source: S, session: RelaySession, messages: Uint8Array[]) {
+    const fromHost = session.kind === 'host';
+    const frames = fromHost
+      ? messages.map(readRelayFrame)
+      : messages.map((bytes) => ({ id: session.id, bytes }));
+    if (frames.some((frame) => frame.id !== frames[0].id || frame.bytes.length > 65536)) throw Error();
+    const client = fromHost
+      ? this.sockets().find((s) => {
+          const c = this.runtime.data(s);
+          return (
+            c.kind === 'client' &&
+            c.id === frames[0].id &&
+            c.hostId === session.hostId &&
+            c.lane === session.lane
+          );
+        })
+      : source;
+    if (!client) return;
+    let charge: RelayCharge = { ok: true };
+    if (this.resources) {
+      const account = this.runtime.data(client).account;
+      if (!account) return this.close(client, 1008, '请重新登录后连接中转');
+      try {
+        charge = await this.resources.consumeRelay(
+          account,
+          frames.map((frame) => frame.bytes.length),
+        );
+      } catch (error) {
+        return this.close(client, 1008, relayResourceFailure(error));
       }
-    } catch (error) {
-      this.close(socket, 1008, relayResourceFailure(error));
-      return false;
     }
-    return !this.runtime.data(socket).closed && this.runtime.isOpen(socket);
+    if (
+      this.runtime.data(source).closed ||
+      !this.runtime.isOpen(source) ||
+      this.runtime.data(client).closed ||
+      !this.runtime.isOpen(client)
+    )
+      return;
+    const target = fromHost ? client : this.host(session.hostId!, session.lane!);
+    const count = charge.ok ? frames.length : (charge.accepted ?? 0);
+    for (const { bytes } of frames.slice(0, count)) {
+      if (!this.send(target, fromHost ? bytes : relayFrame(session.id, bytes))) {
+        if (!fromHost) this.close(client, 1013, 'Host offline');
+        return;
+      }
+      this.runtime.forwarded?.(session.lane!, bytes.length);
+    }
+    if (!charge.ok) this.close(client, 1008, charge.reason);
   }
   async message(socket: S, message: string | Uint8Array) {
-    const id = this.runtime.data(socket).id,
-      size = typeof message === 'string' ? new TextEncoder().encode(message).length : message.byteLength;
-    const queue = this.queues.get(id) ?? { work: Promise.resolve(), bytes: 0 };
-    if (queue.bytes + size > bufferLimit) return this.close(socket, 1013, 'Relay backpressure');
-    queue.bytes += size;
-    this.queues.set(id, queue);
-    queue.work = queue.work
-      .then(() => this.handle(socket, message))
-      .finally(() => {
-        queue.bytes -= size;
-        if (!queue.bytes) this.queues.delete(id);
-      });
-    await queue.work;
+    const { id, kind } = this.runtime.data(socket);
+    const work = this.queues.enqueue(id, this.resources ? kind : undefined, message, (batch) =>
+      this.handle(socket, batch),
+    );
+    if (!work) return this.close(socket, 1013, 'Relay backpressure');
+    await work;
   }
-  private async handle(socket: S, message: string | Uint8Array) {
+  private async handle(socket: S, message: string | Uint8Array[]) {
     try {
       let a = this.runtime.data(socket);
       if (a.closed || !this.runtime.isOpen(socket)) return;
-      if (
-        (typeof message === 'string' ? new TextEncoder().encode(message).length : message.byteLength) >
-        128 * 1024
-      )
-        throw Error();
+      if (typeof message === 'string' && new TextEncoder().encode(message).length > 128 * 1024) throw Error();
       if (a.kind === 'pending') {
         if (typeof message !== 'string' || a.authenticating || !this.validPending(socket)) throw Error();
         this.runtime.save(socket, { ...a, authenticating: true });
@@ -291,21 +310,7 @@ export class RelayCore<S> {
         return;
       }
       if (typeof message !== 'string') {
-        if (a.kind === 'host') {
-          const frame = readRelayFrame(message),
-            client = this.sockets().find((s) => {
-              const c = this.runtime.data(s);
-              return c.kind === 'client' && c.id === frame.id && c.hostId === a.hostId && c.lane === a.lane;
-            });
-          if (client && (await this.charge(client, frame.bytes.length)) && this.send(client, frame.bytes))
-            this.runtime.forwarded?.(a.lane!, frame.bytes.length);
-        } else {
-          if (message.length > 65536) throw Error();
-          if (!(await this.charge(socket, message.length))) return;
-          if (!this.send(this.host(a.hostId!, a.lane!), relayFrame(a.id, message)))
-            this.close(socket, 1013, 'Host offline');
-          else this.runtime.forwarded?.(a.lane!, message.length);
-        }
+        await this.forward(socket, a, message);
       } else if (a.kind === 'host') {
         const value = JSON.parse(message);
         if (value.type === 'routes' && a.lane === 'control') {

@@ -51,6 +51,7 @@ beforeAll(async () => {
         POCKET_PUBLIC_ORIGIN: origin,
         POCKET_IM_TOTP_KEY: Buffer.alloc(32, 42).toString('base64url'),
         POCKET_IM_HUMAN_CONTACTS: 'true',
+        POCKET_ADMIN_UIDS: '10000000',
         POCKET_RELAY_ENROLLMENT: enrollment,
         POCKET_LAGO_URL: 'https://unreachable-billing.invalid',
         POCKET_LAGO_API_KEY: 'isolated-test',
@@ -132,6 +133,19 @@ async function user(username: string, storageBytes = 100, cached = true) {
 
 it('loads Lago entitlements using native Worker fetch and escapes domain namespaces', async () => {
   const u = await user('resourcepolicy', 100, false);
+  const usage = async () =>
+    (
+      await u.request<{ messagingUsage: import('../../src/shared/messaging.js').MessagingUsage }>(
+        '/admin/overview',
+      )
+    ).messagingUsage;
+  const before = await usage();
+  expect(before.sqlRowsWritten).toBeGreaterThan(0);
+  for (let i = 0; i < 10; i++) await u.request('/status');
+  const after = await usage();
+  expect(after.requests - before.requests).toBe(11);
+  expect(after.sqlRowsWritten).toBe(before.sqlRowsWritten);
+  expect(after.alarmsSet).toBe(before.alarmsSet);
   const status = await u.request<ResourceStatus>('/resources');
   expect(status).toMatchObject({
     label: 'Native Worker policy',
@@ -226,4 +240,15 @@ it('requires account-bound relay grants and keeps both-direction traffic limits 
   await expect(
     u.request('/resources/relay-ticket', 'POST', { hostId: identity.peerId, lane: 'control', ticket }),
   ).rejects.toMatchObject({ status: 429 });
+});
+
+it('keeps ordinary polling out of SQLite while protecting sensitive operations across eviction', async () => {
+  const u = await user('pollingusage');
+  const snapshot = () => u.db.exec("SELECT * FROM rate_limits WHERE key LIKE 'ip:%'");
+  for (let i = 0; i < 32; i++) await u.request('/status');
+  expect(await snapshot()).toHaveLength(0);
+  await u.db.exec("UPDATE rate_limits SET count=15, expires=? WHERE key LIKE 'auth:%'", Date.now() + 60000);
+  await mf.unsafeEvictDurableObject(name, 'MessagingHub', { name: 'accounts-v1' });
+  await expect(u.request('/crypto/login', 'POST', {})).rejects.toMatchObject({ status: 429 });
+  await expect(u.request('/status')).resolves.toMatchObject({ registrationEnabled: true });
 });

@@ -158,7 +158,18 @@ export interface AdminDailyActivity {
   fileBytes: number;
   newUsers: number;
 }
+export interface MessagingUsage {
+  since: number;
+  requests: number;
+  syncRequests: number;
+  sqlRowsWritten: number;
+  alarmsSet: number;
+  relayFrames: number;
+  relayBytes: number;
+  relayWrites: number;
+}
 export interface AdminOverview {
+  messagingUsage?: MessagingUsage;
   runtime?: 'cloudflare' | 'node';
   authority: string;
   retentionDays: number;

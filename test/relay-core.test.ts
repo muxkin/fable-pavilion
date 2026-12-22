@@ -79,3 +79,69 @@ it('joins valid client sockets after concurrent grants and never resurrects clos
   expect(replacement.state.kind).toBe('client');
   expect(replacement.code).toBeUndefined();
 });
+
+it('charges only queued frames for the same client and forwards the permitted prefix before closing', async () => {
+  const { relayFrame } = await import('../src/shared/relay-protocol.js');
+  type Socket = { state: RelaySession; received: number[]; code?: number };
+  const sockets: Socket[] = [];
+  const batches: number[][] = [];
+  const core = new RelayCore<Socket>(
+    {
+      sockets: () => sockets,
+      data: (s) => s.state,
+      save: (s, state) => {
+        s.state = state;
+      },
+      isOpen: (s) => !s.code,
+      close: (s, code) => {
+        s.code = code;
+      },
+      send: (s, v) => {
+        if (typeof v !== 'string') s.received.push(v[0]);
+        return true;
+      },
+    },
+    {
+      hasHost: () => true,
+      enrollHost: () => {},
+      route: () => undefined,
+      replaceRoutes: () => {},
+      clearRoutes: () => {},
+    },
+    'fixture',
+    {
+      redeemRelay: async () => {
+        throw Error();
+      },
+      consumeRelay: async (account, sizes) => {
+        batches.push(sizes);
+        return account.ownerId === 'a' ? { ok: false, accepted: 2, reason: 'quota' } : { ok: true };
+      },
+    },
+  );
+  const socket = (kind: 'host' | 'client', ownerId: string) => {
+    const s: Socket = {
+      state: {
+        ...core.createSession('test'),
+        kind,
+        lane: 'control',
+        hostId: 'h',
+        account: { ownerId, sessionHash: 's' },
+      },
+      received: [],
+    };
+    sockets.push(s);
+    return s;
+  };
+  const host = socket('host', 'host'),
+    a = socket('client', 'a'),
+    b = socket('client', 'b');
+  const send = (target: Socket, n: number) =>
+    core.message(host, relayFrame(target.state.id, new Uint8Array(n).fill(n)));
+  await Promise.all([send(a, 1), send(a, 2), send(a, 3), send(b, 4)]);
+  expect(batches).toEqual([[1, 2, 3], [4]]);
+  expect(a.received).toEqual([1, 2]);
+  expect(a.code).toBe(1008);
+  expect(b.received).toEqual([4]);
+  expect(host.code).toBeUndefined();
+});

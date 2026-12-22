@@ -99,3 +99,10 @@ npm run deploy:cf     # 发布到你的 Cloudflare 账户
 - **平台配额与计费**：DO 存储/CPU/休眠计费及 Images 处理计费请参考 Cloudflare 官方文档（[Durable Objects 定价](https://developers.cloudflare.com/durable-objects/platform/pricing/)、[Durable Objects 限制](https://developers.cloudflare.com/durable-objects/platform/limits/)、[Images Binding](https://developers.cloudflare.com/images/optimization/binding/)）。长轮询（最长 25 秒）会产生相应的 DO 活跃时长消耗。
 - **切勿重命名持久化标识**：升级时不得随意更改 DO 类名、Binding 名或删除 Namespace，否则会产生全新的空数据实例。
 - **日志隐私**：默认关闭 Worker 请求观测日志（`observability.enabled = false`），切勿在自定义日志中记录请求正文、Cookie、配对链接或账号密钥。
+
+### 用量与限流
+
+- 普通消息 API 在同一实例内按来源 IP 使用 60 秒固定窗口，每个窗口允许 6,000 次请求。内存最多跟踪 20,000 个来源，容量满后保留已有窗口，过期后释放。实例休眠或重启会重置通用计数。登录、动态码、设备授权、发送、上传等操作仍执行各自的独立 SQLite 限制。实时同步仍限制每个账号最多 5 个并发等待请求。
+- 管理台的“消息服务用量”显示当前 MessagingHub 自唤醒以来的 HTTP 请求数、同步请求数、SQL 写入行数、设置定时器次数和中继计量情况。统计仅保存在内存中，实例休眠、重启或重新发布后清零。SQL 计数按执行游标统计，可能包含回滚操作。中继记账写入是 SQL 写入的一部分。查看每日总量及 RelayHub 的用量，请以 Cloudflare 控制台为准。
+- 相同或更晚的清理任务复用现有定时器，提前唤醒时会重新核对截止时间。中继对未发生变化的路由不重复写入。
+- 工作台连接后立即尝试 WebRTC 协商，保留中继回退。后台标签页使用中继时，周期探测间隔从 20 秒延长至 40 秒。持续遇到 429、服务端错误或 WebSocket 升级失败时，自动重试间隔逐步延长至约一分钟并加入随机偏移。恢复网络或返回前台可提前重试。

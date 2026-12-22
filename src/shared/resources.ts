@@ -30,3 +30,6 @@ export interface RelayAccount {
   ownerId: string;
   sessionHash: string;
 }
+
+export const relayBatchLimit = 64;
+export type RelayCharge = { ok: true } | { ok: false; reason: string; accepted?: number };
