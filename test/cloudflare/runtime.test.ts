@@ -521,6 +521,16 @@ it('processes avatars through the Images binding with authenticated download', a
   });
 });
 
+it('acknowledges a peer close after relay hibernation', async () => {
+  const socket = await host(await createIdentity());
+  await mf.unsafeEvictDurableObject('pocket-test', 'RelayHub', { name: 'relay-v2', webSockets: 'hibernate' });
+  const closed = once(socket, 'close');
+  socket.close(1000, 'done');
+  const [code, reason] = await closed;
+  expect(code).toBe(1000);
+  expect(reason.toString()).toBe('done');
+});
+
 it('retains v2 host authentication, routes and both lanes through hibernation', async () => {
   const identity = await createIdentity(),
     ticket = 'a'.repeat(32);

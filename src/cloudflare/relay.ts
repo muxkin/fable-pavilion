@@ -221,7 +221,12 @@ export class RelayHub extends DurableObject<Env> {
       if (pending) await this.schedule();
     }
   }
-  async webSocketClose(ws: WebSocket) {
+  async webSocketClose(ws: WebSocket, code: number, reason: string) {
+    // Hibernatable sockets need a reciprocal Close frame on peer-initiated shutdown.
+    if (code !== 1006 && ws.readyState !== WebSocket.CLOSED) {
+      if (code >= 1000 && code < 5000 && ![1004, 1005, 1015].includes(code)) ws.close(code, reason);
+      else ws.close();
+    }
     this.core.detach(ws);
     await this.schedule();
   }
