@@ -787,30 +787,32 @@ impl Hosted {
         params: Value,
         limit: Duration,
     ) -> Outcome {
+        const ACK: Duration = Duration::from_secs(5);
+        // Keep waiting for the shared pipe separate from awaiting the write
+        // acknowledgement. Never replay a command, including on a lost poll.
+        let Some(started) = self.host.call_queued(method, params, READ, ACK).await else {
+            return Outcome::Rejected("Codex 插件忙或尚未就绪，本次操作未提交，请稍后重试".into());
+        };
+        if started.is_err() {
+            return Outcome::Uncertain;
+        }
         let wait = async {
-            self.host
-                .call(method, params, Duration::from_secs(5))
-                .await?;
             loop {
                 let result = self
                     .host
-                    .call(
-                        "codex/result",
-                        json!({"request":id}),
-                        Duration::from_secs(5),
-                    )
-                    .await?;
+                    .call_queued("codex/result", json!({"request":id}), limit, ACK)
+                    .await?
+                    .ok()?;
                 if !result.is_null() {
-                    return Ok::<_, anyhow::Error>(serde_json::from_value(result)?);
+                    return serde_json::from_value(result).ok();
                 }
                 sleep(Duration::from_millis(90)).await;
             }
         };
-        // A lost command acknowledgement or result is inconclusive. The gateway never reissues it.
         timeout(limit, wait)
             .await
             .ok()
-            .and_then(Result::ok)
+            .flatten()
             .unwrap_or(Outcome::Uncertain)
     }
 }

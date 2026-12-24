@@ -31,6 +31,7 @@ export const OperationFeedback = tsxComponent(function OperationFeedback(_props:
   onCheck?: () => Promise<void>;
   onRetry?: () => void;
   onDismiss?: () => void;
+  onRestore?: () => void;
 }) {
   const checkingState = shallowRef(false);
   const setChecking = writeRef(checkingState);
@@ -39,7 +40,7 @@ export const OperationFeedback = tsxComponent(function OperationFeedback(_props:
   const checkedState = shallowRef(false);
   const setChecked = writeRef(checkedState);
   const watchCheckError = watchRender();
-  return ({ operation, onCheck, onRetry, onDismiss }) => {
+  return ({ operation, onCheck, onRetry, onDismiss, onRestore }) => {
     const checking = checkingState.value;
     const checkError = checkErrorState.value;
     const checked = checkedState.value;
@@ -63,7 +64,9 @@ export const OperationFeedback = tsxComponent(function OperationFeedback(_props:
     const detail = uncertain
       ? operation.kind === 'open'
         ? '桌面尚未确认会话已打开。可以重试连接，或在电脑上打开此会话。'
-        : `${sending ? '草稿已保留，' : ''}请先核对状态，避免重复${sending ? '发送' : '操作'}。`
+        : checked && sending && onDismiss
+          ? '仍未收到回执。请查看会话，确认后再决定是否重发。'
+          : `${sending ? '草稿已保留，' : ''}请先核对状态，避免重复${sending ? '发送' : '操作'}。`
       : operation.error || (state === 'rejected' ? '草稿已保留，可检查后重试。' : '可在操作记录中查看详情。');
     return (
       <div class={`delivery-feedback ${uncertain ? 'waiting' : 'failed'}`} data-operation-id={id}>
@@ -97,9 +100,16 @@ export const OperationFeedback = tsxComponent(function OperationFeedback(_props:
           </button>
         )}
         {uncertain && checked && onDismiss && (
-          <button type="button" class="secondary" onClick={onDismiss}>
-            忽略并继续
-          </button>
+          <div class="outgoing-actions">
+            {onRestore && (
+              <button type="button" disabled={checking} onClick={onRestore}>
+                移回输入框
+              </button>
+            )}
+            <button type="button" disabled={checking} onClick={onDismiss}>
+              忽略并继续
+            </button>
+          </div>
         )}
         {state === 'rejected' && onRetry && (
           <button type="button" onClick={onRetry}>

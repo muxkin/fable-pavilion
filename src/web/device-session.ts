@@ -1672,7 +1672,7 @@ export class DeviceSession {
     for (const storage of [localStorage, sessionStorage])
       for (const key of Object.keys(storage))
         if (
-          ['pocket-pending:', 'pocket-drafts:'].some(
+          ['pocket-pending:', 'pocket-drafts:', 'pocket-dismissed:'].some(
             (prefix) => key === `${prefix}${deviceId}` || key.startsWith(`${prefix}${deviceId}:`),
           )
         )

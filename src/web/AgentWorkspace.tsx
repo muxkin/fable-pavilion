@@ -26,7 +26,13 @@ import type {
   PluginChoice,
 } from '../shared/types';
 import { applyViewDelta } from '../shared/delta';
-import { forgetPendingOperation, mergeOperation, readPending, rememberOperation } from './operation-state';
+import {
+  dismissedDeliveries,
+  dismissUncertainDelivery,
+  mergeOperation,
+  readPending,
+  rememberOperation,
+} from './operation-state';
 import {
   ModelSettings,
   modelLabel,
@@ -170,6 +176,13 @@ export default tsxComponent(function AgentWorkspace(_props: {
   const setControlRequest = writeRef(controlRequestState);
   const goalOperationId = shallowRef<string>();
   const dismissedDeliveryIds = shallowRef<Set<string>>(new Set());
+  watch(
+    deviceIdState,
+    (id) => {
+      dismissedDeliveryIds.value = dismissedDeliveries(id);
+    },
+    { flush: 'sync' },
+  );
   const settingsDirtyState = shallowRef(false);
   const setSettingsDirty = writeRef(settingsDirtyState);
   const projectsState = shallowRef<{ projects: ProjectSummary[]; total: number; ungrouped: number }>({
@@ -562,6 +575,11 @@ export default tsxComponent(function AgentWorkspace(_props: {
 
     const older = olderState.value;
 
+    function dismissDelivery(operation: Operation, restore = false) {
+      dismissedDeliveryIds.value = new Set(dismissedDeliveryIds.value).add(operation.id);
+      if (operation.state === 'uncertain') dismissUncertainDelivery(deviceId, operation.id);
+      drafts.clearOutgoing(operation, restore);
+    }
     function receiveOperation(operation: Operation) {
       const previous = operationSnapshots.current.get(operation.id);
       // Apply the same ordering rule before journal writes and draft side effects.
@@ -572,7 +590,11 @@ export default tsxComponent(function AgentWorkspace(_props: {
         creationRequest.current = undefined;
       if (operationSnapshots.current.size > 256)
         operationSnapshots.current.delete(operationSnapshots.current.keys().next().value!);
-      rememberOperation(deviceId, operation);
+      if (
+        !dismissedDeliveryIds.value.has(operation.id) ||
+        !['received', 'dispatching', 'uncertain'].includes(operation.state)
+      )
+        rememberOperation(deviceId, operation);
       drafts.settle(operation);
       if (operation.kind === 'rename' && operation.state === 'completed' && previous?.state !== 'completed') {
         void api<{ thread: ThreadSummary }>(`/threads/${encodeURIComponent(operation.threadId)}`)
@@ -1514,7 +1536,7 @@ export default tsxComponent(function AgentWorkspace(_props: {
         ((delivery.state === 'rejected' || delivery.state === 'failed') &&
           latestMessageAt > delivery.updatedAt + 5_000));
     const composerDelivery =
-      delivery?.id === outgoingOperation?.id || staleFailedDelivery ? undefined : delivery;
+      (delivery?.id === outgoingOperation?.id && !echoed) || staleFailedDelivery ? undefined : delivery;
     const draftHasContent = !!(
       draft.trim() ||
       uploads.length ||
@@ -1918,8 +1940,8 @@ export default tsxComponent(function AgentWorkspace(_props: {
                               )
                           : undefined
                       }
-                      onMoveToDraft={() => drafts.clearOutgoing(outgoing.operation, true)}
-                      onDismiss={() => drafts.clearOutgoing(outgoing.operation)}
+                      onMoveToDraft={() => dismissDelivery(outgoing.operation, true)}
+                      onDismiss={() => dismissDelivery(outgoing.operation)}
                     />
                   )}
                   {showCodexActivity && (
@@ -2073,18 +2095,7 @@ export default tsxComponent(function AgentWorkspace(_props: {
                             ? () => void sendDraft()
                             : undefined
                         }
-                        onDismiss={
-                          composerDelivery
-                            ? () => {
-                                const next = new Set(dismissedDeliveryIds.value);
-                                next.add(composerDelivery.id);
-                                dismissedDeliveryIds.value = next;
-                                if (composerDelivery.state === 'uncertain') {
-                                  forgetPendingOperation(deviceId, composerDelivery.id);
-                                }
-                              }
-                            : undefined
-                        }
+                        onDismiss={composerDelivery ? () => dismissDelivery(composerDelivery) : undefined}
                       />
                     </>
                   }

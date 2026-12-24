@@ -82,7 +82,14 @@ export const OutgoingMessageCard = tsxComponent(function OutgoingMessageCard(_pr
                     : t('已发送', 'Sent')}
               </span>
             )}
-            <OperationFeedback operation={operation} onCheck={onCheck} onRetry={onRetry} />
+            <OperationFeedback
+              key={operation.id}
+              operation={operation}
+              onCheck={onCheck}
+              onRetry={onRetry}
+              onDismiss={operation.state === 'uncertain' ? onDismiss : undefined}
+              onRestore={!draftHasContent ? onMoveToDraft : undefined}
+            />
             {hasFailure && (
               <div class="outgoing-actions">
                 {operation.state === 'rejected' && !draftHasContent && (

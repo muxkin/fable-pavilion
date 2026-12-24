@@ -1202,7 +1202,9 @@ button {
 .delivery-indicator { display: flex; flex: 0 0 16px; align-items: center; justify-content: center; }
 .delivery-copy { display: grid; gap: 2px; flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .delivery-copy small { font-size: 11px; color: var(--muted); }
-.delivery-feedback.waiting { background: var(--surface-subtle); }
+.delivery-feedback.waiting { background: var(--surface-subtle); flex-wrap: wrap; }
+.delivery-feedback.waiting .delivery-copy { flex-basis: 110px; }
+.delivery-feedback .outgoing-actions { flex-basis: 100%; justify-content: flex-end; }
 .delivery-feedback.waiting .delivery-indicator { color: var(--accent); }
 .delivery-feedback.confirmed { color: var(--accent); }
 .delivery-feedback.failed { background: var(--danger-soft); color: var(--danger); }

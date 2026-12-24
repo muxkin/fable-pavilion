@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { mergeOperation, readPending, rememberOperation } from '../src/web/operation-state';
+import { dismissedDeliveries, dismissUncertainDelivery, mergeOperation, readPending, rememberOperation } from '../src/web/operation-state';
 import type { Operation } from '../src/shared/types';
 
 const operation: Operation = {
@@ -52,4 +52,18 @@ it('retains a created conversation across delayed first-turn receipts', () => {
   expect(mergeOperation([uncertain], started)).toEqual([uncertain]);
   const completed = { ...uncertain, state: 'completed' as const, updatedAt: 30 };
   expect(mergeOperation([uncertain], completed)).toEqual([completed]);
+});
+
+it('scopes dismissed uncertain deliveries to a device and keeps other pending requests', () => {
+  const values = new Map();
+  vi.stubGlobal('localStorage', {
+    getItem: (k: string) => values.get(k),
+    setItem: (k: string, v: string) => values.set(k, v),
+  });
+  rememberOperation('device', operation);
+  rememberOperation('device', { ...operation, id: 'other' });
+  dismissUncertainDelivery('device', operation.id);
+  expect(readPending('device', 'thread').map((op) => op.id)).toEqual(['other']);
+  expect([...dismissedDeliveries('device')]).toEqual([operation.id]);
+  expect(dismissedDeliveries('device:another-backend').size).toBe(0);
 });

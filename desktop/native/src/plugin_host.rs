@@ -609,47 +609,83 @@ impl Host {
         created: Option<&RecordCreated<'_>>,
     ) -> Result<Value> {
         let reply = timeout(limit, async {
-            let allowed = || !self.quiesced.load(Ordering::Acquire);
-            ensure!(allowed(), "原生插件正在切换版本");
-            let mut slot = self.runtime.lock().await;
-            ensure!(allowed(), "原生插件正在切换版本");
-            if !slot.process.as_ref().is_some_and(|process| process.ready) {
-                self.upload.store(false, Ordering::Relaxed);
-                slot.stop().await?;
-                let package = slot.package.clone().context("未安装已绑定的原生插件")?;
-                self.initialize(&mut slot, &package).await?;
-            }
-            let process = slot.process.as_mut().expect("initialized native plugin");
-            // Cancelling a frame leaves its stream unusable. Keep the child until it is reaped.
-            process.ready = false;
-            let mut reply = process.request_with_progress(method, args, created).await;
-            process.ready = reply.as_ref().err().is_none_or(|error| {
-                error.is::<Refused>()
-                    || error.is::<MissingAttachment>()
-                    || error.is::<HistoryUnavailable>()
-            });
-            if !process.ready {
-                self.upload.store(false, Ordering::Relaxed);
-                let _ = slot.stop().await;
-            }
-            if let (Ok(value), Some(package)) = (&mut reply, &slot.package) {
-                if method == "adapter/status" && value["info"].is_object() {
-                    value["info"]["product"] = json!(package.manifest.product);
-                    value["info"]["adapterVersion"] = json!(package.manifest.version);
-                    if !value["info"]["version"].is_string() {
-                        value["info"]["version"] = json!(package.manifest.version);
-                    }
-                } else if method == "codex/refresh" && value.is_object() {
-                    value["adapterVersion"] = json!(package.manifest.version);
-                }
-            }
-            reply
+            let mut slot = self.ready_slot().await?;
+            self.request_in_slot(&mut slot, method, args, created).await
         })
         .await;
         if reply.is_err() {
             self.upload.store(false, Ordering::Relaxed);
         }
         reply?
+    }
+
+    // A long read can occupy the single plugin pipe. Only None proves that
+    // this request never entered the pipe. Errors after that are ambiguous.
+    pub(crate) async fn call_queued(
+        &self,
+        method: &'static str,
+        args: Value,
+        queue_limit: Duration,
+        reply_limit: Duration,
+    ) -> Option<Result<Value>> {
+        let mut slot = timeout(queue_limit, self.ready_slot()).await.ok()?.ok()?;
+        let reply = timeout(
+            reply_limit,
+            self.request_in_slot(&mut slot, method, args, None),
+        )
+        .await;
+        if reply.is_err() {
+            self.upload.store(false, Ordering::Relaxed);
+        }
+        Some(reply.unwrap_or_else(|error| Err(error.into())))
+    }
+
+    async fn ready_slot(&self) -> Result<tokio::sync::MutexGuard<'_, Runtime>> {
+        let allowed = || !self.quiesced.load(Ordering::Acquire);
+        ensure!(allowed(), "原生插件正在切换版本");
+        let mut slot = self.runtime.lock().await;
+        ensure!(allowed(), "原生插件正在切换版本");
+        if !slot.process.as_ref().is_some_and(|process| process.ready) {
+            self.upload.store(false, Ordering::Relaxed);
+            slot.stop().await?;
+            let package = slot.package.clone().context("未安装已绑定的原生插件")?;
+            self.initialize(&mut slot, &package).await?;
+        }
+        Ok(slot)
+    }
+
+    async fn request_in_slot(
+        &self,
+        slot: &mut Runtime,
+        method: &'static str,
+        args: Value,
+        created: Option<&RecordCreated<'_>>,
+    ) -> Result<Value> {
+        let process = slot.process.as_mut().expect("initialized native plugin");
+        // Cancelling a frame leaves its stream unusable. Keep the child until it is reaped.
+        process.ready = false;
+        let mut reply = process.request_with_progress(method, args, created).await;
+        process.ready = reply.as_ref().err().is_none_or(|error| {
+            error.is::<Refused>()
+                || error.is::<MissingAttachment>()
+                || error.is::<HistoryUnavailable>()
+        });
+        if !process.ready {
+            self.upload.store(false, Ordering::Relaxed);
+            let _ = slot.stop().await;
+        }
+        if let (Ok(value), Some(package)) = (&mut reply, &slot.package) {
+            if method == "adapter/status" && value["info"].is_object() {
+                value["info"]["product"] = json!(package.manifest.product);
+                value["info"]["adapterVersion"] = json!(package.manifest.version);
+                if !value["info"]["version"].is_string() {
+                    value["info"]["version"] = json!(package.manifest.version);
+                }
+            } else if method == "codex/refresh" && value.is_object() {
+                value["adapterVersion"] = json!(package.manifest.version);
+            }
+        }
+        reply
     }
 
     async fn describe(&self) -> Result<Value> {
@@ -1299,6 +1335,29 @@ mod maintenance_tests {
         host.runtime.lock().await.process = Some(process);
         host.maintenance.store(true, Ordering::Release);
         host
+    }
+
+    #[tokio::test]
+    async fn queued_write_distinguishes_a_busy_pipe_from_a_lost_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let host = provider("bad-generation", &marker).await;
+        let slot = host.runtime.lock().await;
+        let params = json!({"action":"hold","token":"fixture"});
+        let limit = Duration::from_secs(3);
+        assert!(
+            host.call_queued("codex/execute", params.clone(), Duration::ZERO, limit)
+                .await
+                .is_none()
+        );
+        assert!(slot.process.as_ref().unwrap().ready);
+        drop(slot);
+        // Once a frame is written an invalid reply must never permit a safe retry.
+        assert!(matches!(
+            host.call_queued("codex/execute", params, limit, limit)
+                .await,
+            Some(Err(_))
+        ));
     }
 
     #[tokio::test]

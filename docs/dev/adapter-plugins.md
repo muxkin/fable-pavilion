@@ -215,6 +215,8 @@ agent-space-native --adapter result <REQUEST_ID>
 
 共享连接通过 `turn/start`、`turn/steer`、`turn/interrupt` 控制任务。`thread/settings/update` 的空响应仅表示已受理，插件还要核对同一会话的设置回显或 `thread/settings/updated` 通知。权限变更不通过恢复会话模拟。回合结束时，`itemsView: "summary"` 可以只包含最终答复，`notLoaded` 可以没有条目。插件按原生条目 ID 合并增量，保留用户输入与工具顺序，完整快照才替换已有列表。旧版无标记的非空列表沿用完整快照语义。
 
+桌面网关通过同一条插件管道串行读写。提交 Codex 操作时，等待管道和插件就绪最多 12 秒，提交后单独等待 5 秒接收启动回执。未进入管道就超时或初始化失败时，网关返回 `rejected`。进入管道后丢失回执或结果时保留 `uncertain`，只查询原请求，禁止自动重发。工作台忽略待确认提示只解除本地发送限制，不修改电脑上的操作记录。
+
 会话快照的 `controlSource` 标记来源，取值为 `follower`、`shared`、`observe`、`delegated` 或 `standalone`。网关通过 `codex/execute` 传递快照的 `epoch`，连接更换后拒绝旧请求。旧插件未在 `codex/refresh` 的 `availability.control_mode` 中声明模式时，新网关只使用历史读取能力。
 
 插件启动的 stdio 子进程在回合运行或等待审批时独立于页面订阅。切换会话、关闭工作台或网络断开后，重新订阅同一会话可以接回原进程。子进程退出前，插件会推迟维护更新。

@@ -1,7 +1,7 @@
 /** Deterministic delivery faults against an isolated host, never a real conversation. */
 import { chromium, expect } from '@playwright/test';
 import { registerWorkbenchFixture } from '../lib/messaging-smoke.js';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { config, host, native, store, registry, close } from './v2-fixture.js';
@@ -9,7 +9,7 @@ import { TURN } from '../../test/helpers.js';
 import { DeliveryError } from '../../src/server/delivery-error.js';
 import { RpcError } from '../../src/shared/rpc.js';
 
-const output = process.env.TEST_OUTPUT ?? join(tmpdir(), 'pocket-delivery-qa');
+const output = process.env.TEST_OUTPUT ?? await mkdtemp(join(tmpdir(), 'pocket-delivery-qa-'));
 await mkdir(output, { recursive: true });
 const backend = registry.get();
 const execute = backend.execute;
@@ -45,6 +45,9 @@ const page = await context.newPage();
 const checks = [],
   errors = [];
 page.on('pageerror', (error) => errors.push(error.message));
+page.on('console', (message) => {
+  if (['warning', 'error'].includes(message.type())) console.warn(message.type(), message.text().slice(0, 180));
+});
 const outgoing = page.locator('.transcript .outgoing-message');
 const feedback = outgoing.locator('.delivery-feedback');
 const send = page.locator('.composer .send-button');
@@ -117,6 +120,51 @@ try {
   await expect(draft).toHaveValue('');
   await noPendingJournal();
   checks.push('uncertain keeps draft, only queries original ID and never resends');
+
+  await submit('unconfirmed delivery to restore', 'uncertain');
+  const restore = feedback.getByRole('button', { name: '移回输入框' });
+  const dismiss = feedback.getByRole('button', { name: '忽略并继续' });
+  await expect(feedback).toHaveClass(/waiting/);
+  await expect(dismiss).toHaveCount(0);
+  const beforeRestore = executions;
+  await feedback.getByRole('button', { name: '核对状态', exact: true }).click();
+  await expect(feedback).toContainText('仍未收到回执');
+  expect(new URL(page.url()).origin).toBe(config.origin);
+  expect(await page.title()).toBeTruthy();
+  await expect(page.locator('vite-error-overlay')).toHaveCount(0);
+  for (const width of [320, 390, 1440]) {
+    await page.setViewportSize({ width, height: 844 });
+    await expect(restore).toBeInViewport();
+    await expect(dismiss).toBeInViewport();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await outgoing.screenshot({ path: join(output, `checked-${width}.png`) });
+  }
+  await restore.click();
+  await expect(outgoing).toHaveCount(0);
+  await expect(draft).toHaveValue('unconfirmed delivery to restore');
+  await expect(send).toBeEnabled();
+  await noPendingJournal();
+  await page.reload();
+  await expect(draft).toHaveValue('unconfirmed delivery to restore');
+  await expect(send).toBeEnabled({ timeout: 20000 });
+  await expect(page.locator('.delivery-feedback.waiting')).toHaveCount(0);
+  expect(executions).toBe(beforeRestore);
+  await submit('uncertain while composing', 'uncertain');
+  await expect(feedback).toHaveClass(/waiting/);
+  await draft.fill('preserve the next draft');
+  await feedback.getByRole('button', { name: '核对状态', exact: true }).click();
+  await expect(dismiss).toBeVisible();
+  await expect(restore).toHaveCount(0);
+  await dismiss.click();
+  await expect(send).toBeEnabled();
+  await expect(draft).toHaveValue('preserve the next draft');
+  await noPendingJournal();
+  await page.reload();
+  await expect(draft).toHaveValue('preserve the next draft');
+  await expect(send).toBeEnabled({ timeout: 20000 });
+  await noPendingJournal();
+  expect(executions).toBe(beforeRestore + 1);
+  checks.push('checked uncertainty can be restored or dismissed without resending, overwriting drafts or blocking on reload');
 
   await submit('known rejection fixture', 'rejected');
   await expect(feedback).toHaveClass(/failed/);

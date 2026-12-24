@@ -61,3 +61,26 @@ export function forgetPendingOperation(deviceId: string, operationId: string): v
     /* ignore storage errors */
   }
 }
+
+// On reconnect the host replays recent operations, including uncertain ones.
+// Persist only the local decision to stop blocking, never a fabricated receipt.
+export function dismissedDeliveries(deviceId: string): Set<string> {
+  try {
+    const ids = JSON.parse(localStorage.getItem(`pocket-dismissed:${deviceId}`) ?? '[]');
+    if (Array.isArray(ids)) return new Set(ids.filter((id) => typeof id === 'string').slice(-128));
+  } catch {
+    // Storage may be unavailable.
+  }
+  return new Set();
+}
+
+export function dismissUncertainDelivery(deviceId: string, id: string) {
+  const ids = dismissedDeliveries(deviceId);
+  ids.add(id);
+  try {
+    localStorage.setItem(`pocket-dismissed:${deviceId}`, JSON.stringify([...ids].slice(-128)));
+  } catch {
+    // The workspace also keeps the decision in memory.
+  }
+  forgetPendingOperation(deviceId, id);
+}
